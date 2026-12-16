@@ -3567,112 +3567,6 @@ jobs:
           p.write_text(s.replace(a, b, 1))
           print("C5 source patch applied: msm_readl_ctl -> val=0")
           C5EOF
-      - name: Build kernel
-        run: |
-          set -o pipefail
-          cd kernel54
-          # 强制重编译 drivers/of/platform.c (P27-F1 probe patch applied in previous step)
-          rm -f out/drivers/of/platform.o out/drivers/of/built-in.a out/arch/arm64/boot/Image
-          rm -f out/drivers/soc/qcom/cmd-db.o out/drivers/regulator/rpmh-regulator.o
-          rm -f out/drivers/base/dd.o out/drivers/base/built-in.a
-          rm -f out/drivers/base/core.o out/drivers/scsi/ufs/ufs-qcom.o out/drivers/scsi/ufs/built-in.a
-          rm -f out/drivers/clk/qcom/common.o out/drivers/clk/qcom/built-in.a
-          rm -f out/lib/*.o out/mm/*.o out/lib/built-in.a out/mm/built-in.a
-          rm -f out/drivers/firmware/qcom_scm.o out/drivers/misc/qseecom.o
-          rm -f out/drivers/scsi/ufs/ufs-qcom.o out/drivers/scsi/ufs/ufshcd.o out/drivers/scsi/ufs/built-in.a
-          rm -f out/drivers/iommu/arm-smmu-qcom.o out/drivers/iommu/built-in.a out/drivers/iommu/arm-smmu-qcom.*.o
-          rm -f out/drivers/input/touchscreen/stmfts.o
-          rm -f out/drivers/staging/android/ion/heaps/msm_ion.o out/drivers/staging/android/ion/ion.o
-          rm -f out/drivers/staging/android/ion/ion.o out/drivers/port_cas/cas_qcom/bq27z561_fg.o
-          rm -f out/drivers/port_cas/aw8697_haptic/aw8697.o out/drivers/port_cas/aw8697_haptic/built-in.a
-          rm -f out/arch/arm64/mm/built-in.a
-          touch include/linux/mm.h include/linux/kobject.h drivers/firmware/qcom_scm.c drivers/misc/qseecom.c
-          touch drivers/of/platform.c
-          export ARCH=arm64
-          export LLVM=1
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          export CCACHE_DIR=$HOME/.cache/ccache
-          export CCACHE_COMPILERCHECK=content
-          export CC="ccache clang-14"
-          export CXX="ccache clang++-14"
-          export CCACHE_DIR=$HOME/.cache/ccache
-          ccache -z
-          # CACHE-FIX: masquerade clang/clang++ -> ccache (LLVM=1 overrides CC env,
-          # so the real compiler invocation must be intercepted via PATH).
-          mkdir -p /tmp/ccache-masquerade
-          ln -sf $(which ccache) /tmp/ccache-masquerade/clang
-          ln -sf $(which ccache) /tmp/ccache-masquerade/clang++
-          ln -sf $(which ccache) /tmp/ccache-masquerade/clang-14
-          ln -sf $(which ccache) /tmp/ccache-masquerade/clang++-14
-          export PATH="/tmp/ccache-masquerade:$PATH"
-          echo "CACHE-FIX: masquerade ready: $(ls -l /tmp/ccache-masquerade | head -6)"
-          which clang; clang --version | head -1
-          export LD=ld.lld-14
-          export AR=llvm-ar-14
-          export NM=llvm-nm-14
-          export OBJCOPY=llvm-objcopy-14
-          export OBJDUMP=llvm-objdump-14
-          export STRIP=llvm-strip-14
-          export HOSTCC=clang-14
-          export HOSTLD=ld.lld-14
-          sudo ln -sf $(which ld.lld-14) /usr/local/bin/ld.lld
-          sudo ln -sf $(which llvm-ar-14) /usr/local/bin/llvm-ar
-          sudo ln -sf $(which llvm-nm-14) /usr/local/bin/llvm-nm
-          sudo ln -sf $(which llvm-objcopy-14) /usr/local/bin/llvm-objcopy
-          sudo ln -sf $(which llvm-objdump-14) /usr/local/bin/llvm-objdump
-          sudo ln -sf $(which llvm-strip-14) /usr/local/bin/llvm-strip
-          # CACHE-FIX: removed bare clang symlink (was bypassing ccache)
-          # 如果 out 目录没有 .config，执行完整配置流程
-          if [ ! -f out/.config ]; then
-            echo "=== 首次配置 ==="
-            make O=out gki_defconfig
-            if [ -f arch/arm64/configs/vendor/kona_QGKI.config ]; then
-              cd out && ../scripts/kconfig/merge_config.sh -m .config ../arch/arm64/configs/vendor/kona_QGKI.config && cd ..
-            fi
-            bash scripts/config --file out/.config --enable I2C
-            bash scripts/config --file out/.config --enable POWER_SUPPLY
-            bash scripts/config --file out/.config --enable INPUT
-            bash scripts/config --file out/.config --enable INPUT_MISC
-            bash scripts/config --file out/.config --enable MHI_BUS
-            bash scripts/config --file out/.config --enable SM_GCC_KONA
-            bash scripts/config --file out/.config --enable QCOM_PDC
-            bash scripts/config --file out/.config --enable SCSI_UFS_QCOM
-            bash scripts/config --file out/.config --enable SCSI_UFSHCD_PLATFORM
-            bash scripts/config --file out/.config --disable USB_PD_POLICY
-          else
-            echo "=== 缓存命中，使用已有 .config ==="
-          fi
-          # ====== 强制启用 earlycon/console 配置 (每次都执行, 幂等) ======
-          echo "=== 启用 SERIAL_MSM_GENI_CONSOLE (earlycon + console) ==="
-          # v6: 恢复串口驱动 + 禁用 EFI stub (XBL 不认 MZ 头)
-          bash scripts/config --file out/.config --enable ARCH_QCOM
-          bash scripts/config --file out/.config --enable MSM_GENI_SE
-          bash scripts/config --file out/.config --enable SERIAL_MSM_GENI
-          bash scripts/config --file out/.config --enable SERIAL_MSM_GENI_CONSOLE
-          bash scripts/config --file out/.config --disable QCOM_GENI_SE
-          # 强制关闭 EFI stub - XBL 只认纯 ARM64 Image
-          bash scripts/config --file out/.config --disable EFI
-          bash scripts/config --file out/.config --disable EFI_STUB
-          bash scripts/config --file out/.config --disable EFI_ARM_STUB
-          # v8: 禁用 DRM_MSM 显示驱动 (排除 DPU/MDSS 早期静默崩溃)
-          bash scripts/config --file out/.config --disable DRM_MSM
-          bash scripts/config --file out/.config --enable REGULATOR_RPMH_VENDOR
-          bash scripts/config --file out/.config --enable QCOM_COMMAND_DB
-          bash scripts/config --file out/.config --disable LTO_CLANG
-          bash scripts/config --file out/.config --enable LTO_NONE
-          # C24-1: disable module-signature FORCE (GKI key != A16 vendor key)
-          #   MODULE_SIG kept on (unsigned -> taint) but FORCE off (no reject)
-          bash scripts/config --file out/.config --disable MODULE_SIG_FORCE
-          # C24-3: EROFS (A16 system partition). ZIP auto-selects LZ4_DECOMPRESS.
-          #   NOTE: CONFIG_EROFS_FS_ZIP_LZ4 does NOT exist in 5.4 GKI Kconfig.
-          bash scripts/config --file out/.config --enable EROFS_FS
-          bash scripts/config --file out/.config --enable EROFS_FS_ZIP
-          # C26-1: touch driver (fts@49 compatible="st,fts"; our driver must bind it)
-          bash scripts/config --file out/.config --enable INPUT_TOUCHSCREEN
-          bash scripts/config --file out/.config --enable TOUCHSCREEN_STMFTS
-          bash scripts/config --file out/.config --enable ION_MSM_HEAPS
-          bash scripts/config --file out/.config --enable ION_SYSTEM_HEAP
-          # 强制重算依赖
       # ===== V1PP: 应用 4 份冻结 diff（含基线 SHA256 前置校验） =====
       - name: "V1PP: verify baseline + apply 4 frozen diffs"
         run: |
@@ -3875,7 +3769,114 @@ jobs:
             echo "PROBE COUNT MISMATCH (expected 21)"; exit 1
           fi
           echo "=== V1PP 探针注入完成 ==="
+      - name: Build kernel
+        run: |
+          set -o pipefail
+          cd kernel54
+          # 强制重编译 drivers/of/platform.c (P27-F1 probe patch applied in previous step)
+          rm -f out/drivers/of/platform.o out/drivers/of/built-in.a out/arch/arm64/boot/Image
+          rm -f out/drivers/soc/qcom/cmd-db.o out/drivers/regulator/rpmh-regulator.o
+          rm -f out/drivers/base/dd.o out/drivers/base/built-in.a
+          rm -f out/drivers/base/core.o out/drivers/scsi/ufs/ufs-qcom.o out/drivers/scsi/ufs/built-in.a
+          rm -f out/drivers/clk/qcom/common.o out/drivers/clk/qcom/built-in.a
+          rm -f out/lib/*.o out/mm/*.o out/lib/built-in.a out/mm/built-in.a
+          rm -f out/drivers/firmware/qcom_scm.o out/drivers/misc/qseecom.o
+          rm -f out/drivers/scsi/ufs/ufs-qcom.o out/drivers/scsi/ufs/ufshcd.o out/drivers/scsi/ufs/built-in.a
+          rm -f out/drivers/iommu/arm-smmu-qcom.o out/drivers/iommu/built-in.a out/drivers/iommu/arm-smmu-qcom.*.o
+          rm -f out/drivers/input/touchscreen/stmfts.o
+          rm -f out/drivers/staging/android/ion/heaps/msm_ion.o out/drivers/staging/android/ion/ion.o
+          rm -f out/drivers/staging/android/ion/ion.o out/drivers/port_cas/cas_qcom/bq27z561_fg.o
+          rm -f out/drivers/port_cas/aw8697_haptic/aw8697.o out/drivers/port_cas/aw8697_haptic/built-in.a
+          rm -f out/arch/arm64/mm/built-in.a
+          touch include/linux/mm.h include/linux/kobject.h drivers/firmware/qcom_scm.c drivers/misc/qseecom.c
+          touch drivers/of/platform.c
+          export ARCH=arm64
+          export LLVM=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CCACHE_DIR=$HOME/.cache/ccache
+          export CCACHE_COMPILERCHECK=content
+          export CC="ccache clang-14"
+          export CXX="ccache clang++-14"
+          export CCACHE_DIR=$HOME/.cache/ccache
+          ccache -z
+          # CACHE-FIX: masquerade clang/clang++ -> ccache (LLVM=1 overrides CC env,
+          # so the real compiler invocation must be intercepted via PATH).
+          mkdir -p /tmp/ccache-masquerade
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang++
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang-14
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang++-14
+          export PATH="/tmp/ccache-masquerade:$PATH"
+          echo "CACHE-FIX: masquerade ready: $(ls -l /tmp/ccache-masquerade | head -6)"
+          which clang; clang --version | head -1
+          export LD=ld.lld-14
+          export AR=llvm-ar-14
+          export NM=llvm-nm-14
+          export OBJCOPY=llvm-objcopy-14
+          export OBJDUMP=llvm-objdump-14
+          export STRIP=llvm-strip-14
+          export HOSTCC=clang-14
+          export HOSTLD=ld.lld-14
+          sudo ln -sf $(which ld.lld-14) /usr/local/bin/ld.lld
+          sudo ln -sf $(which llvm-ar-14) /usr/local/bin/llvm-ar
+          sudo ln -sf $(which llvm-nm-14) /usr/local/bin/llvm-nm
+          sudo ln -sf $(which llvm-objcopy-14) /usr/local/bin/llvm-objcopy
+          sudo ln -sf $(which llvm-objdump-14) /usr/local/bin/llvm-objdump
+          sudo ln -sf $(which llvm-strip-14) /usr/local/bin/llvm-strip
+          # CACHE-FIX: removed bare clang symlink (was bypassing ccache)
+          # 如果 out 目录没有 .config，执行完整配置流程
+          if [ ! -f out/.config ]; then
+            echo "=== 首次配置 ==="
+            make O=out gki_defconfig
+            if [ -f arch/arm64/configs/vendor/kona_QGKI.config ]; then
+              cd out && ../scripts/kconfig/merge_config.sh -m .config ../arch/arm64/configs/vendor/kona_QGKI.config && cd ..
+            fi
+            bash scripts/config --file out/.config --enable I2C
+            bash scripts/config --file out/.config --enable POWER_SUPPLY
+            bash scripts/config --file out/.config --enable INPUT
+            bash scripts/config --file out/.config --enable INPUT_MISC
+            bash scripts/config --file out/.config --enable MHI_BUS
+            bash scripts/config --file out/.config --enable SM_GCC_KONA
+            bash scripts/config --file out/.config --enable QCOM_PDC
+            bash scripts/config --file out/.config --enable SCSI_UFS_QCOM
+            bash scripts/config --file out/.config --enable SCSI_UFSHCD_PLATFORM
+            bash scripts/config --file out/.config --disable USB_PD_POLICY
+          else
+            echo "=== 缓存命中，使用已有 .config ==="
+          fi
+          # ====== 强制启用 earlycon/console 配置 (每次都执行, 幂等) ======
+          echo "=== 启用 SERIAL_MSM_GENI_CONSOLE (earlycon + console) ==="
+          # v6: 恢复串口驱动 + 禁用 EFI stub (XBL 不认 MZ 头)
+          bash scripts/config --file out/.config --enable ARCH_QCOM
+          bash scripts/config --file out/.config --enable MSM_GENI_SE
+          bash scripts/config --file out/.config --enable SERIAL_MSM_GENI
+          bash scripts/config --file out/.config --enable SERIAL_MSM_GENI_CONSOLE
+          bash scripts/config --file out/.config --disable QCOM_GENI_SE
+          # 强制关闭 EFI stub - XBL 只认纯 ARM64 Image
+          bash scripts/config --file out/.config --disable EFI
+          bash scripts/config --file out/.config --disable EFI_STUB
+          bash scripts/config --file out/.config --disable EFI_ARM_STUB
+          # v8: 禁用 DRM_MSM 显示驱动 (排除 DPU/MDSS 早期静默崩溃)
+          bash scripts/config --file out/.config --disable DRM_MSM
+          bash scripts/config --file out/.config --enable REGULATOR_RPMH_VENDOR
+          bash scripts/config --file out/.config --enable QCOM_COMMAND_DB
+          bash scripts/config --file out/.config --disable LTO_CLANG
+          bash scripts/config --file out/.config --enable LTO_NONE
+          # C24-1: disable module-signature FORCE (GKI key != A16 vendor key)
+          #   MODULE_SIG kept on (unsigned -> taint) but FORCE off (no reject)
+          bash scripts/config --file out/.config --disable MODULE_SIG_FORCE
+          # C24-3: EROFS (A16 system partition). ZIP auto-selects LZ4_DECOMPRESS.
+          #   NOTE: CONFIG_EROFS_FS_ZIP_LZ4 does NOT exist in 5.4 GKI Kconfig.
+          bash scripts/config --file out/.config --enable EROFS_FS
+          bash scripts/config --file out/.config --enable EROFS_FS_ZIP
+          # C26-1: touch driver (fts@49 compatible="st,fts"; our driver must bind it)
+          bash scripts/config --file out/.config --enable INPUT_TOUCHSCREEN
+          bash scripts/config --file out/.config --enable TOUCHSCREEN_STMFTS
+          bash scripts/config --file out/.config --enable ION_MSM_HEAPS
+          bash scripts/config --file out/.config --enable ION_SYSTEM_HEAP
+          # 强制重算依赖
           make O=out ARCH=arm64 olddefconfig
+          # 验证关键 CONFIG
           echo "=== 验证关键 CONFIG ==="
           for cfg in \
               CONFIG_SCSI_UFSHCD_QTI \
