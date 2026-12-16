@@ -1,0 +1,4065 @@
+name: build-cas-v1pp-ice-probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+      - name: Install deps
+        run: |
+          for attempt in 1 2 3 4 5; do
+            echo "=== apt attempt $attempt ==="
+            sudo apt-get update && sudo apt-get install -y build-essential bc bison flex libssl-dev libelf-dev device-tree-compiler python3 python3-pip xz-utils curl ca-certificates clang-14 lld-14 llvm-14 gcc-aarch64-linux-gnu ccache && break
+            echo "apt attempt $attempt failed, retrying in 30s..."
+            sleep 30
+          done
+          which clang-14 && which aarch64-linux-gnu-gcc && which ld.lld-14
+      # ===== 缓存 1: 内核源码 =====
+      - name: Cache kernel source
+        id: cache-src
+        uses: actions/cache@v4
+        with:
+          path: kernel54
+          key: kernel-src-5.4-qgki-c32-fresh-${{ github.run_id }}
+      - name: Restore ccache (cross-run)
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          key: kernel-ccache-clang14-v1-${{ github.run_id }}
+          restore-keys: |
+            kernel-ccache-clang14-v1-
+            kernel-ccache-clang14-
+            ccache-cas-c22-
+            ccache-cas-c20-
+      - name: Clone 5.4 kernel
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          rm -rf kernel54
+          git clone --depth=1 -b 5.4 https://github.com/rofikkerneldev/qgki_kona_5.4.git kernel54
+      - name: Fetch and Move 4.19 sources
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd kernel54
+          mkdir -p port_cas_temp/cas_qcom
+          BASE="https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/cas-q-oss"
+          curl -sL --max-time 60 -o include/linux/pmic-voter.h "$BASE/include/linux/pmic-voter.h"
+          curl -sL --max-time 60 -o port_cas_temp/cas_qcom/pmic-voter.c "$BASE/drivers/power/supply/qcom/pmic-voter.c"
+          for dir in "drivers/input/misc/aw8697_haptic:aw8697_haptic" "drivers/power/supply/cas_qcom:cas_qcom"; do
+            SRC=$(echo $dir | cut -d: -f1)
+            DEST="port_cas_temp/$(echo $dir | cut -d: -f2)"
+            mkdir -p "$DEST"
+            API_URL="https://api.github.com/repos/MiCode/Xiaomi_Kernel_OpenSource/contents/$SRC?ref=cas-q-oss"
+            curl -sL "$API_URL" | grep '"name"' | awk -F'"' '{print $4}' | while read f; do
+              if [ "$f" != "pmic-voter.c" ] || [ "$DEST" != "port_cas_temp/cas_qcom" ]; then
+                curl -sL --max-time 60 -o "$DEST/$f" "$BASE/$SRC/$f" 2>/dev/null
+              fi
+            done
+          done
+          rm -rf drivers/port_cas
+          mv port_cas_temp drivers/port_cas
+          test -s drivers/port_cas/cas_qcom/battery.c || exit 1
+          test -s drivers/port_cas/cas_qcom/pmic-voter.c || exit 1
+      - name: Suture power_supply.h
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd kernel54
+          cp include/linux/power_supply.h include/linux/power_supply.h.bak
+          curl -sL --max-time 60 -o /tmp/ps_4_19.h "https://raw.githubusercontent.com/MiCode/Xiaomi_Kernel_OpenSource/cas-q-oss/include/linux/power_supply.h"
+          python3 << 'PYEOF'
+          import re
+          from pathlib import Path
+          target_h = Path("include/linux/power_supply.h")
+          content = target_h.read_text()
+          cas = Path('/tmp/ps_4_19.h').read_text()
+          all_symbols = set(re.findall(r'\b(POWER_SUPPLY_[A-Z0-9_]+)\b', cas))
+          missing = [s for s in all_symbols if s not in content]
+          if missing:
+              insertion = "\n\n/* Injected from 4.19 */\n"
+              for i, m in enumerate(missing):
+                  insertion += f"#ifndef {m}\n#define {m} (0x8000 + {i})\n#endif\n"
+              last_endif = content.rfind('#endif')
+              target_h.write_text(content[:last_endif] + insertion + content[last_endif:])
+          PYEOF
+
+      - name: Patch API compatibility
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'PYEOF'
+          from pathlib import Path
+          for path in Path("drivers/port_cas").rglob("*.c"):
+              text = path.read_text(errors="replace")
+              text = text.replace('wakeup_source_register("', 'wakeup_source_register(NULL, "')
+              text = text.replace("asm/uaccess.h", "linux/uaccess.h")
+              if "do_gettimeofday" in text and "ktime_get_real_ts64" not in text:
+                  preamble = "#include <linux/time64.h>\n#include <linux/ktime.h>\n#include <linux/timekeeping.h>\n"
+                  preamble += "#define do_gettimeofday(tv) do { struct timespec64 _ts; ktime_get_real_ts64(&_ts); (tv)->tv_sec = _ts.tv_sec; (tv)->tv_usec = _ts.tv_nsec / 1000; } while (0)\n"
+                  text = preamble + text
+              path.write_text(text)
+          PYEOF
+      - name: Configure Makefiles
+        if: steps.cache-src.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          cd kernel54
+          grep -q 'port_cas' drivers/Makefile || echo 'obj-y += port_cas/' >> drivers/Makefile
+          printf 'obj-y += aw8697_haptic/\nobj-y += cas_qcom/\n' > drivers/port_cas/Makefile
+          printf 'obj-y += aw8697.o\n' > drivers/port_cas/aw8697_haptic/Makefile
+          printf 'obj-y += bq27z561_fg.o\n' > drivers/port_cas/cas_qcom/Makefile
+          # trace.h: clang-14 无法解析 TRACE_INCLUDE_PATH，注释掉 define_trace.h 引用
+          grep -q "ccflags-y.*drivers/clk/qcom" drivers/clk/qcom/Makefile || sed -i "1i ccflags-y += -I$(pwd)/drivers/clk/qcom" drivers/clk/qcom/Makefile
+          # 禁用 gcc-wrapper.py forbidden warning 包装器
+          sed -i '/^CC.*gcc-wrapper\.py/c\CC\t\t= $(REAL_CC)' Makefile
+      # ===== 新增: 检查 serial Kconfig 真实配置符号 =====
+      - name: "C21-A: decapitate aw8697 haptic (stub, no I2C deadlock)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          # Replace the real aw8697.o with an empty stub -> probe never runs,
+          # so the a8c000.i2c blocking read at boot cannot deadlock the main thread.
+          printf 'obj-y += aw8697_stub.o\n' > drivers/port_cas/aw8697_haptic/Makefile
+          cat > drivers/port_cas/aw8697_haptic/aw8697_stub.c << 'AWSTUB_EOF'
+          /* C21-A: aw8697 haptic deliberately disabled.
+           * The vendor haptic probe performs blocking I2C reads (a8c000.i2c)
+           * that time out (-110) on this kona/5.4 port and stalled boot at
+           * ~2.3s (WDT bark @11s). We don't need haptics: compile a no-op.
+           */
+          #include <linux/init.h>
+          #include <linux/module.h>
+          static int __init aw8697_stub_init(void)
+          {
+                  pr_info("[C21-AW8697] haptic driver disabled (I2C deadlock avoided)\n");
+                  return 0;
+          }
+          module_init(aw8697_stub_init);
+          MODULE_LICENSE("GPL v2");
+          AWSTUB_EOF
+          # make sure the old object is not reused from cache
+          rm -f out/drivers/port_cas/aw8697_haptic/aw8697.o
+          grep -q 'C21-AW8697' drivers/port_cas/aw8697_haptic/aw8697_stub.c
+          echo "C21-A: aw8697 stub installed (probe disabled)"
+      - name: Check serial Kconfig symbols
+        run: |
+          cd kernel54
+          echo "=== 检查 Kconfig 和 Makefile 的配置符号 ==="
+          grep -nE 'SERIAL_MSM_GENI(_CONSOLE|_EARLY_CONSOLE)?' drivers/tty/serial/Kconfig drivers/tty/serial/Makefile || true
+      # ===== 缓存 2: 编译输出 (增量编译) =====
+      - name: Restore build output cache
+        id: out-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: kernel54/out
+          key: kernel-build-out-c40-v27-clang14-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            kernel-build-out-c40-v27-clang14-
+      - name: "Strip all probes from head.S (B0 clean build)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'PYEOF'
+          from pathlib import Path
+          p = Path("arch/arm64/kernel/head.S")
+          text = p.read_text()
+          # Strip probe 9: remove .Lprobe9 busy loop at __primary_switched entry
+          old9 = '__primary_switched:\n.Lprobe9:\n\tb\t.Lprobe9\n\tadrp'
+          new9 = '__primary_switched:\n\tadrp'
+          if old9 in text:
+              text = text.replace(old9, new9, 1)
+              print("stripped probe 9")
+          else:
+              if '__primary_switched:\n\tadrp' in text:
+                  print("probe 9 not found (already clean)")
+              else:
+                  print("ERROR: __primary_switched marker unexpected")
+                  exit(1)
+          # Verify NO probe residue of any kind
+          residue = []
+          for label in ['.Lprobe6a', '.Lprobe7', '.Lprobe8', '.Lprobe9']:
+              if label in text:
+                  residue.append(label)
+          if '1:\n\tb\t1b' in text:
+              residue.append('1:/b 1b busy')
+          if residue:
+              print("ERROR: probe residue found:", residue)
+              exit(1)
+          print("VERIFIED: head.S is pure original, zero probes")
+          p.write_text(text)
+          PYEOF
+          grep -A10 "^__primary_switch:" arch/arm64/kernel/head.S | head -14
+
+      - name: "Insert P27-F1 probe into drivers/of/platform.c (atomic counter stop@332 in bus_create)"
+        run: |
+          echo "C13: probe disabled (C6 pure, no STOP_AT loop; LTO-off needs source patches)"
+          exit 0
+          set -euo pipefail
+          cd kernel54
+          if git checkout -- drivers/of/platform.c 2>/dev/null; then
+            echo "git checkout: drivers/of/platform.c restored to pristine"
+          else
+            echo "git checkout failed, re-fetch pristine from upstream"
+            curl -sL --max-time 60 -o drivers/of/platform.c https://raw.githubusercontent.com/rofikkerneldev/qgki_kona_5.4/5.4/drivers/of/platform.c
+          fi
+          if grep -nE 'P2[0-9]|P1[0-9]|p20b_count|level == 3' drivers/of/platform.c; then
+            echo "ERROR: old probe residue still present after restore!"
+            exit 1
+          fi
+          echo "CLEAN: no P10-P20 residue after restore"
+          python3 << 'PYEOF2'
+          from pathlib import Path
+          p = Path("drivers/of/platform.c")
+          text = p.read_text()
+          a1 = "static const struct of_device_id of_skipped_node_table[] = {\n\t{ .compatible = \"operating-points-v2\", },\n\t{} /* Empty terminated list */\n};\n"
+          r1 = a1 + "static atomic_t p27c_count = ATOMIC_INIT(0);\nstatic bool p27c_active;\n#define P27C_STOP_AT 332\n"
+          a2 = "\t/* Populate everything else. */\n\tof_platform_default_populate(NULL, NULL, NULL);\n\n\treturn 0;"
+          r2 = "\t/* Populate everything else. */\n\tatomic_set(&p27c_count, 0);\n\tWRITE_ONCE(p27c_active, true);\n\tof_platform_default_populate(NULL, NULL, NULL);\n\tWRITE_ONCE(p27c_active, false);\n\n\treturn 0;"
+          a3 = "\tconst char *bus_id = NULL;\n\tvoid *platform_data = NULL;\n\tint rc = 0;\n\n\t/* Make sure it has a compatible property */"
+          r3 = "\tconst char *bus_id = NULL;\n\tvoid *platform_data = NULL;\n\tint rc = 0;\n\n\t/* P27-F1: stop at bus_create call #332 (before any filter) */\n\tif (READ_ONCE(p27c_active)) {\n\t\tint p27c_n = atomic_inc_return(&p27c_count);\n\t\tif (p27c_n == P27C_STOP_AT) {\n\t\t\tfor (;;)\n\t\t\t\tcpu_relax();\n\t\t}\n\t}\n\n\t/* Make sure it has a compatible property */"
+          if "P27-F1: stop at bus_create call #332" in text:
+              print("P27-F1 already present (idempotent)")
+          else:
+              assert text.count(a1) == 1, "a1"
+              assert text.count(a2) == 1, "a2"
+              assert text.count(a3) == 1, "a3"
+              text = text.replace(a1, r1, 1).replace(a2, r2, 1).replace(a3, r3, 1)
+              p.write_text(text)
+              print("P27-F1 inserted (atomic counter stop@332 in of_platform_bus_create)")
+          assert text.count("P27C_STOP_AT") == 2, "define + use"
+          assert text.count("p27c_active") == 4, "decl + read + 2 writes"
+          assert text.count("atomic_set(&p27c_count, 0);") == 1
+          assert text.count("atomic_inc_return(&p27c_count)") == 1
+          assert text.count("for (;;)") == 1
+          i_decl = text.find("static atomic_t p27c_count")
+          i_probe = text.find("if (READ_ONCE(p27c_active))")
+          i_arm = text.find("WRITE_ONCE(p27c_active, true);")
+          i_call = text.find("of_platform_default_populate(NULL, NULL, NULL);\n\tWRITE_ONCE(p27c_active, false);")
+          assert i_decl < i_probe < i_arm < i_call, "ordering"
+          assert "for_each_matching_node(node, reserved_mem_matches)" in text, "reserved-mem kept"
+          assert text.count('of_find_node_by_path("/firmware")') == 1, "/firmware kept"
+          assert text.count("of_platform_populate(node, NULL, NULL, NULL);") == 1, "fw populate kept"
+          print("VERIFIED: P27-F1 counter@100 armed only around full-tree call; segments kept")
+          PYEOF2
+          grep -n -B2 -A8 'P27-F1: stop at bus_create call #332' drivers/of/platform.c
+      - name: "C11: port vendor rpmh-regulator driver (qcom,rpmh-arc/vrm/xob-regulator)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          mkdir -p include/dt-bindings/regulator
+          cat > drivers/regulator/rpmh-regulator.c << 'RPMH_REG_EOF'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /* Copyright (c) 2016-2019, The Linux Foundation. All rights reserved. */
+          
+          #define pr_fmt(fmt) "%s: " fmt, __func__
+          
+          #include <linux/bitops.h>
+          #include <linux/err.h>
+          #include <linux/kernel.h>
+          #include <linux/module.h>
+          #include <linux/of.h>
+          #include <linux/of_device.h>
+          #include <linux/platform_device.h>
+          #include <linux/slab.h>
+          #include <linux/string.h>
+          #include <linux/regulator/driver.h>
+          #include <linux/regulator/machine.h>
+          #include <linux/regulator/of_regulator.h>
+          
+          #include <soc/qcom/cmd-db.h>
+          #include <soc/qcom/rpmh.h>
+          
+          #include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
+          
+          /**
+           * enum rpmh_regulator_type - supported RPMh accelerator types
+           * %RPMH_REGULATOR_TYPE_VRM:	RPMh VRM accelerator which supports voting on
+           *				enable, voltage, mode, and headroom voltage of
+           *				LDO, SMPS, VS, and BOB type PMIC regulators.
+           * %RPMH_REGULATOR_TYPE_ARC:	RPMh ARC accelerator which supports voting on
+           *				the CPR managed voltage level of LDO and SMPS
+           *				type PMIC regulators.
+           * %RPMH_REGULATOR_TYPE_XOB:	RPMh XOB accelerator which supports voting on
+           *				the enable state of PMIC regulators.
+           */
+          enum rpmh_regulator_type {
+          	RPMH_REGULATOR_TYPE_VRM,
+          	RPMH_REGULATOR_TYPE_ARC,
+          	RPMH_REGULATOR_TYPE_XOB,
+          };
+          
+          /**
+           * enum rpmh_regulator_hw_type - supported PMIC regulator hardware types
+           * This enum defines the specific regulator type along with its PMIC family.
+           */
+          enum rpmh_regulator_hw_type {
+          	RPMH_REGULATOR_HW_TYPE_UNKNOWN,
+          	RPMH_REGULATOR_HW_TYPE_PMIC4_LDO,
+          	RPMH_REGULATOR_HW_TYPE_PMIC4_HFSMPS,
+          	RPMH_REGULATOR_HW_TYPE_PMIC4_FTSMPS,
+          	RPMH_REGULATOR_HW_TYPE_PMIC4_BOB,
+          	RPMH_REGULATOR_HW_TYPE_PMIC5_LDO,
+          	RPMH_REGULATOR_HW_TYPE_PMIC5_HFSMPS,
+          	RPMH_REGULATOR_HW_TYPE_PMIC5_FTSMPS,
+          	RPMH_REGULATOR_HW_TYPE_PMIC5_BOB,
+          	RPMH_REGULATOR_HW_TYPE_MAX,
+          };
+          
+          /**
+           * enum rpmh_regulator_reg_index - RPMh accelerator register indices
+           * %RPMH_REGULATOR_REG_VRM_VOLTAGE:	VRM voltage voting register index
+           * %RPMH_REGULATOR_REG_ARC_LEVEL:	ARC voltage level voting register index
+           * %RPMH_REGULATOR_REG_VRM_ENABLE:	VRM enable voltage voting register index
+           * %RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE: Place-holder for enable aggregation.
+           *					ARC does not have a specific register
+           *					for enable voting.  Instead, ARC level
+           *					0 corresponds to "disabled" for a given
+           *					ARC regulator resource if supported.
+           * %RPMH_REGULATOR_REG_XOB_ENABLE:	XOB enable voting register index
+           * %RPMH_REGULATOR_REG_ENABLE:		Common enable index used in callback
+           *					functions for both ARC and VRM.
+           * %RPMH_REGULATOR_REG_VRM_MODE:	VRM regulator mode voting register index
+           * %RPMH_REGULATOR_REG_VRM_HEADROOM:	VRM headroom voltage voting register
+           *					index
+           * %RPMH_REGULATOR_REG_ARC_REAL_MAX:	Upper limit of real existent ARC
+           *					register indices
+           * %RPMH_REGULATOR_REG_ARC_MAX:		Exclusive upper limit of ARC register
+           *					indices
+           * %RPMH_REGULATOR_REG_XOB_MAX:		Exclusive upper limit of XOB register
+           *					indices
+           * %RPMH_REGULATOR_REG_VRM_MAX:		Exclusive upper limit of VRM register
+           *					indices
+           * %RPMH_REGULATOR_REG_MAX:		Combined exclusive upper limit of ARC
+           *					and VRM register indices
+           *
+           * Register addresses are calculated as: base_addr + sizeof(u32) * reg_index
+           */
+          enum rpmh_regulator_reg_index {
+          	RPMH_REGULATOR_REG_VRM_VOLTAGE		= 0,
+          	RPMH_REGULATOR_REG_ARC_LEVEL		= 0,
+          	RPMH_REGULATOR_REG_VRM_ENABLE		= 1,
+          	RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE	= RPMH_REGULATOR_REG_VRM_ENABLE,
+          	RPMH_REGULATOR_REG_XOB_ENABLE		= RPMH_REGULATOR_REG_VRM_ENABLE,
+          	RPMH_REGULATOR_REG_ENABLE		= RPMH_REGULATOR_REG_VRM_ENABLE,
+          	RPMH_REGULATOR_REG_VRM_MODE		= 2,
+          	RPMH_REGULATOR_REG_VRM_HEADROOM		= 3,
+          	RPMH_REGULATOR_REG_ARC_REAL_MAX		= 1,
+          	RPMH_REGULATOR_REG_ARC_MAX		= 2,
+          	RPMH_REGULATOR_REG_XOB_MAX		= 2,
+          	RPMH_REGULATOR_REG_VRM_MAX		= 4,
+          	RPMH_REGULATOR_REG_MAX			= 4,
+          };
+          
+          /*
+           * This is the number of bytes used for each command DB aux data entry of an
+           * ARC resource.
+           */
+          #define RPMH_ARC_LEVEL_SIZE		2
+          
+          /*
+           * This is the maximum number of voltage levels that may be defined for an ARC
+           * resource.
+           */
+          #define RPMH_ARC_MAX_LEVELS		16
+          
+          #define RPMH_REGULATOR_LEVEL_OFF	0
+          
+          /* Min and max limits of VRM resource request parameters */
+          #define RPMH_VRM_MIN_UV			0
+          #define RPMH_VRM_MAX_UV			8191000
+          
+          #define RPMH_VRM_HEADROOM_MIN_UV	0
+          #define RPMH_VRM_HEADROOM_MAX_UV	511000
+          
+          #define RPMH_VRM_MODE_MIN		0
+          #define RPMH_VRM_MODE_MAX		7
+          
+          /* XOB voting registers are found in the VRM hardware module */
+          #define CMD_DB_HW_XOB			CMD_DB_HW_VRM
+          
+          /**
+           * struct rpmh_regulator_request - rpmh request data
+           * @reg:			Array of RPMh accelerator register values
+           * @valid:			Bitmask identifying which of the register values
+           *				are valid/initialized
+           */
+          struct rpmh_regulator_request {
+          	u32				reg[RPMH_REGULATOR_REG_MAX];
+          	u32				valid;
+          };
+          
+          /**
+           * struct rpmh_regulator_mode - RPMh VRM mode attributes
+           * @pmic_mode:			Raw PMIC mode value written into VRM mode voting
+           *				register (i.e. RPMH_REGULATOR_MODE_*)
+           * @framework_mode:		Regulator framework mode value
+           *				(i.e. REGULATOR_MODE_*)
+           * @min_load_ua:		The minimum load current in microamps which
+           *				would utilize this mode
+           *
+           * Software selects the lowest mode for which aggr_load_ua >= min_load_ua.
+           */
+          struct rpmh_regulator_mode {
+          	u32				pmic_mode;
+          	u32				framework_mode;
+          	int				min_load_ua;
+          };
+          
+          struct rpmh_vreg;
+          
+          /**
+           * struct rpmh_aggr_vreg - top level aggregated rpmh regulator resource data
+           *		structure
+           * @dev:			Device pointer to the rpmh aggregated regulator
+           *				device
+           * @resource_name:		Name of rpmh regulator resource which is mapped
+           *				to an RPMh accelerator address via command DB.
+           *				This name must match to one that is defined by
+           *				the bootloader.
+           * @addr:			Base address of the regulator resource within
+           *				an RPMh accelerator
+           * @lock:			Mutex lock used for locking between regulators
+           *				common to a single aggregated resource
+           * @regulator_type:		RPMh accelerator type for this regulator
+           *				resource
+           * @regulator_hw_type:		The regulator hardware type (e.g. LDO or SMPS)
+           *				along with PMIC family (i.e. PMIC4 or PMIC5)
+           * @level:			Mapping from ARC resource specific voltage
+           *				levels (0 to RPMH_ARC_MAX_LEVELS - 1) to common
+           *				consumer voltage levels (i.e.
+           *				RPMH_REGULATOR_LEVEL_*).  These values are read
+           *				out of the AUX data found in command DB for a
+           *				given ARC resource.
+           * @level_count:		The number of valid entries in the level array
+           * @always_wait_for_ack:	Boolean flag indicating if a request must always
+           *				wait for an ACK from RPMh before continuing even
+           *				if it corresponds to a strictly lower power
+           *				state (e.g. enabled --> disabled).
+           * @next_wait_for_ack:		Boolean flag indicating that the next request
+           *				sent must wait for an ACK.  This is used to
+           *				ensure that the driver waits for the voltage to
+           *				slew down in the case that the requested max_uV
+           *				value is lower than the last requested voltage.
+           * @sleep_request_sent:		Boolean flag indicating that a sleep set request
+           *				has been sent at some point due to it diverging
+           *				from the active set request.  After that point,
+           *				the sleep set requests must always be sent for
+           *				a given resource.
+           * @vreg:			Array of rpmh regulator structs representing the
+           *				individual regulators sharing the aggregated
+           *				regulator resource.
+           * @vreg_count:			The number of entries in the vreg array.
+           * @mode:			An array of modes supported by an RPMh VRM
+           *				regulator resource.
+           * @mode_count:			The number of entries in the mode array.
+           * @aggr_req_active:		Aggregated active set RPMh accelerator register
+           *				request
+           * @aggr_req_sleep:		Aggregated sleep set RPMh accelerator register
+           *				request
+           */
+          struct rpmh_aggr_vreg {
+          	struct device			*dev;
+          	const char			*resource_name;
+          	u32				addr;
+          	struct mutex			lock;
+          	enum rpmh_regulator_type	regulator_type;
+          	enum rpmh_regulator_hw_type	regulator_hw_type;
+          	u32				level[RPMH_ARC_MAX_LEVELS];
+          	int				level_count;
+          	bool				always_wait_for_ack;
+          	bool				next_wait_for_ack;
+          	bool				sleep_request_sent;
+          	struct rpmh_vreg		*vreg;
+          	int				vreg_count;
+          	struct rpmh_regulator_mode	*mode;
+          	int				mode_count;
+          	struct rpmh_regulator_request	aggr_req_active;
+          	struct rpmh_regulator_request	aggr_req_sleep;
+          };
+          
+          /**
+           * struct rpmh_vreg - individual rpmh regulator data structure encapsulating a
+           *		regulator framework regulator device and its corresponding
+           *		rpmh request
+           * @of_node:			Device node pointer for the individual rpmh
+           *				regulator
+           * @name:			Name of the regulator
+           * @rdesc:			Regulator descriptor
+           * @rdev:			Regulator device pointer returned by
+           *				devm_regulator_register()
+           * @aggr_vreg:			Pointer to the aggregated rpmh regulator
+           *				resource
+           * @set_active:			Boolean flag indicating that requests made by
+           *				this regulator should take affect in the active
+           *				set
+           * @set_sleep:			Boolean flag indicating that requests made by
+           *				this regulator should take affect in the sleep
+           *				set
+           * @req:			RPMh accelerator register request
+           * @mode_index:			RPMh VRM regulator mode selected by index into
+           *				aggr_vreg->mode
+           */
+          struct rpmh_vreg {
+          	struct device_node		*of_node;
+          	struct regulator_desc		rdesc;
+          	struct regulator_dev		*rdev;
+          	struct rpmh_aggr_vreg		*aggr_vreg;
+          	bool				set_active;
+          	bool				set_sleep;
+          	struct rpmh_regulator_request	req;
+          	int				mode_index;
+          };
+          
+          #define RPMH_REGULATOR_MODE_COUNT		5
+          
+          #define RPMH_REGULATOR_MODE_PMIC4_LDO_RM	4
+          #define RPMH_REGULATOR_MODE_PMIC4_LDO_LPM	5
+          #define RPMH_REGULATOR_MODE_PMIC4_LDO_HPM	7
+          
+          #define RPMH_REGULATOR_MODE_PMIC4_SMPS_RM	4
+          #define RPMH_REGULATOR_MODE_PMIC4_SMPS_PFM	5
+          #define RPMH_REGULATOR_MODE_PMIC4_SMPS_AUTO	6
+          #define RPMH_REGULATOR_MODE_PMIC4_SMPS_PWM	7
+          
+          #define RPMH_REGULATOR_MODE_PMIC4_BOB_PASS	0
+          #define RPMH_REGULATOR_MODE_PMIC4_BOB_PFM	1
+          #define RPMH_REGULATOR_MODE_PMIC4_BOB_AUTO	2
+          #define RPMH_REGULATOR_MODE_PMIC4_BOB_PWM	3
+          
+          #define RPMH_REGULATOR_MODE_PMIC5_LDO_RM	3
+          #define RPMH_REGULATOR_MODE_PMIC5_LDO_LPM	4
+          #define RPMH_REGULATOR_MODE_PMIC5_LDO_HPM	7
+          
+          #define RPMH_REGULATOR_MODE_PMIC5_HFSMPS_RM	3
+          #define RPMH_REGULATOR_MODE_PMIC5_HFSMPS_PFM	4
+          #define RPMH_REGULATOR_MODE_PMIC5_HFSMPS_AUTO	6
+          #define RPMH_REGULATOR_MODE_PMIC5_HFSMPS_PWM	7
+          
+          #define RPMH_REGULATOR_MODE_PMIC5_FTSMPS_RM	3
+          #define RPMH_REGULATOR_MODE_PMIC5_FTSMPS_PWM	7
+          
+          #define RPMH_REGULATOR_MODE_PMIC5_BOB_PASS	2
+          #define RPMH_REGULATOR_MODE_PMIC5_BOB_PFM	4
+          #define RPMH_REGULATOR_MODE_PMIC5_BOB_AUTO	6
+          #define RPMH_REGULATOR_MODE_PMIC5_BOB_PWM	7
+          
+          /*
+           * Mappings from RPMh generic modes to VRM accelerator modes and regulator
+           * framework modes for each regulator type.
+           */
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic4_ldo[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_RET] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_LDO_RM,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_LPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_LDO_LPM,
+          		.framework_mode = REGULATOR_MODE_IDLE,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_LDO_HPM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic4_smps[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_RET] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_SMPS_RM,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_LPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_SMPS_PFM,
+          		.framework_mode = REGULATOR_MODE_IDLE,
+          	},
+          	[RPMH_REGULATOR_MODE_AUTO] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_SMPS_AUTO,
+          		.framework_mode = REGULATOR_MODE_NORMAL,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_SMPS_PWM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic4_bob[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_PASS] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_BOB_PASS,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_LPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_BOB_PFM,
+          		.framework_mode = REGULATOR_MODE_IDLE,
+          	},
+          	[RPMH_REGULATOR_MODE_AUTO] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_BOB_AUTO,
+          		.framework_mode = REGULATOR_MODE_NORMAL,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC4_BOB_PWM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic5_ldo[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_RET] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_LDO_RM,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_LPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_LDO_LPM,
+          		.framework_mode = REGULATOR_MODE_IDLE,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_LDO_HPM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic5_hfsmps[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_RET] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_HFSMPS_RM,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_LPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_HFSMPS_PFM,
+          		.framework_mode = REGULATOR_MODE_IDLE,
+          	},
+          	[RPMH_REGULATOR_MODE_AUTO] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_HFSMPS_AUTO,
+          		.framework_mode = REGULATOR_MODE_NORMAL,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_HFSMPS_PWM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic5_ftsmps[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_RET] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_FTSMPS_RM,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_FTSMPS_PWM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode
+          rpmh_regulator_mode_map_pmic5_bob[RPMH_REGULATOR_MODE_COUNT] = {
+          	[RPMH_REGULATOR_MODE_PASS] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_BOB_PASS,
+          		.framework_mode = REGULATOR_MODE_STANDBY,
+          	},
+          	[RPMH_REGULATOR_MODE_LPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_BOB_PFM,
+          		.framework_mode = REGULATOR_MODE_IDLE,
+          	},
+          	[RPMH_REGULATOR_MODE_AUTO] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_BOB_AUTO,
+          		.framework_mode = REGULATOR_MODE_NORMAL,
+          	},
+          	[RPMH_REGULATOR_MODE_HPM] = {
+          		.pmic_mode = RPMH_REGULATOR_MODE_PMIC5_BOB_PWM,
+          		.framework_mode = REGULATOR_MODE_FAST,
+          	},
+          };
+          
+          static const struct rpmh_regulator_mode * const
+          rpmh_regulator_mode_map[RPMH_REGULATOR_HW_TYPE_MAX] = {
+          	[RPMH_REGULATOR_HW_TYPE_PMIC4_LDO]
+          		= rpmh_regulator_mode_map_pmic4_ldo,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC4_HFSMPS]
+          		= rpmh_regulator_mode_map_pmic4_smps,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC4_FTSMPS]
+          		= rpmh_regulator_mode_map_pmic4_smps,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC4_BOB]
+          		= rpmh_regulator_mode_map_pmic4_bob,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC5_LDO]
+          		= rpmh_regulator_mode_map_pmic5_ldo,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC5_HFSMPS]
+          		= rpmh_regulator_mode_map_pmic5_hfsmps,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC5_FTSMPS]
+          		= rpmh_regulator_mode_map_pmic5_ftsmps,
+          	[RPMH_REGULATOR_HW_TYPE_PMIC5_BOB]
+          		= rpmh_regulator_mode_map_pmic5_bob,
+          };
+          
+          /*
+           * This voltage in uV is returned by get_voltage functions when there is no way
+           * to determine the current voltage level.  It is needed because the regulator
+           * framework treats a 0 uV voltage as an error.
+           */
+          #define VOLTAGE_UNKNOWN 1
+          
+          #define vreg_err(vreg, message, ...) \
+          	pr_err("%s: " message, (vreg)->rdesc.name, ##__VA_ARGS__)
+          #define vreg_info(vreg, message, ...) \
+          	pr_info("%s: " message, (vreg)->rdesc.name, ##__VA_ARGS__)
+          #define vreg_debug(vreg, message, ...) \
+          	pr_debug("%s: " message, (vreg)->rdesc.name, ##__VA_ARGS__)
+          
+          #define aggr_vreg_err(aggr_vreg, message, ...) \
+          	pr_err("%s: " message, (aggr_vreg)->resource_name, ##__VA_ARGS__)
+          #define aggr_vreg_info(aggr_vreg, message, ...) \
+          	pr_info("%s: " message, (aggr_vreg)->resource_name, ##__VA_ARGS__)
+          #define aggr_vreg_debug(aggr_vreg, message, ...) \
+          	pr_debug("%s: " message, (aggr_vreg)->resource_name, ##__VA_ARGS__)
+          
+          #define DEBUG_PRINT_BUFFER_SIZE 256
+          static const char *const rpmh_regulator_state_names[] = {
+          	[RPMH_SLEEP_STATE]		= "sleep ",
+          	[RPMH_WAKE_ONLY_STATE]		= "wake  ",
+          	[RPMH_ACTIVE_ONLY_STATE]	= "active",
+          };
+          
+          static const char *const rpmh_regulator_vrm_param_names[] = {
+          	[RPMH_REGULATOR_REG_VRM_VOLTAGE]	= "mv",
+          	[RPMH_REGULATOR_REG_VRM_ENABLE]		= "en",
+          	[RPMH_REGULATOR_REG_VRM_MODE]		= "mode",
+          	[RPMH_REGULATOR_REG_VRM_HEADROOM]	= "hr_mv",
+          };
+          
+          static const char *const rpmh_regulator_arc_param_names[] = {
+          	[RPMH_REGULATOR_REG_ARC_LEVEL]		= "hlvl",
+          };
+          
+          static const char *const rpmh_regulator_xob_param_names[] = {
+          	[RPMH_REGULATOR_REG_XOB_ENABLE]		= "en",
+          };
+          
+          static const int max_reg_index_map[] = {
+          	[RPMH_REGULATOR_TYPE_VRM] = RPMH_REGULATOR_REG_VRM_MAX,
+          	[RPMH_REGULATOR_TYPE_ARC] = RPMH_REGULATOR_REG_ARC_MAX,
+          	[RPMH_REGULATOR_TYPE_XOB] = RPMH_REGULATOR_REG_XOB_MAX,
+          };
+          
+          /**
+           * rpmh_regulator_get_max_reg_index() - return the number of registers
+           *		associated with the rpmh resource
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           *
+           * Return: max number of registers for the aggr_vreg rpmh resource
+           */
+          static int rpmh_regulator_get_max_reg_index(struct rpmh_aggr_vreg *aggr_vreg)
+          {
+          	if (aggr_vreg->regulator_type >= ARRAY_SIZE(max_reg_index_map))
+          		return -EINVAL;
+          	else
+          		return max_reg_index_map[aggr_vreg->regulator_type];
+          }
+          
+          /**
+           * rpmh_regulator_req() - print the rpmh regulator request to the kernel log
+           * @vreg:		Pointer to the RPMh regulator
+           * @current_req:	Pointer to the new request
+           * @prev_req:		Pointer to the last request
+           * @sent_mask:		Bitmask which specifies the parameters sent in this
+           *			request
+           * @state:		The rpmh state that the request was sent for
+           *
+           * Return: none
+           */
+          static void rpmh_regulator_req(struct rpmh_vreg *vreg,
+          		struct rpmh_regulator_request *current_req,
+          		struct rpmh_regulator_request *prev_req,
+          		u32 sent_mask,
+          		enum rpmh_state state)
+          {
+          	struct rpmh_aggr_vreg *aggr_vreg = vreg->aggr_vreg;
+          	char buf[DEBUG_PRINT_BUFFER_SIZE];
+          	size_t buflen = DEBUG_PRINT_BUFFER_SIZE;
+          	const char *const *param_name;
+          	int i, max_reg_index;
+          	int pos = 0;
+          	u32 valid;
+          	bool first;
+          
+          	switch (aggr_vreg->regulator_type) {
+          	case RPMH_REGULATOR_TYPE_VRM:
+          		max_reg_index = RPMH_REGULATOR_REG_VRM_MAX;
+          		param_name = rpmh_regulator_vrm_param_names;
+          		break;
+          	case RPMH_REGULATOR_TYPE_ARC:
+          		max_reg_index = RPMH_REGULATOR_REG_ARC_REAL_MAX;
+          		param_name = rpmh_regulator_arc_param_names;
+          		break;
+          	case RPMH_REGULATOR_TYPE_XOB:
+          		max_reg_index = RPMH_REGULATOR_REG_XOB_MAX;
+          		param_name = rpmh_regulator_xob_param_names;
+          		break;
+          	default:
+          		return;
+          	}
+          
+          	pos += scnprintf(buf + pos, buflen - pos,
+          			"%s (%s), addr=0x%05X: s=%s; sent: ",
+          			aggr_vreg->resource_name, vreg->rdesc.name,
+          			aggr_vreg->addr, rpmh_regulator_state_names[state]);
+          
+          	valid = sent_mask;
+          	first = true;
+          	for (i = 0; i < max_reg_index; i++) {
+          		if (valid & BIT(i)) {
+          			pos += scnprintf(buf + pos, buflen - pos, "%s%s=%u",
+          					(first ? "" : ", "), param_name[i],
+          					current_req->reg[i]);
+          			first = false;
+          			if (aggr_vreg->regulator_type
+          				== RPMH_REGULATOR_TYPE_ARC
+          			    && i == RPMH_REGULATOR_REG_ARC_LEVEL)
+          				pos += scnprintf(buf + pos, buflen - pos,
+          					" (vlvl=%u)",
+          					aggr_vreg->level[current_req->reg[i]]);
+          		}
+          	}
+          
+          	valid = prev_req->valid & ~sent_mask;
+          
+          	if (valid)
+          		pos += scnprintf(buf + pos, buflen - pos, "; prev: ");
+          	first = true;
+          	for (i = 0; i < max_reg_index; i++) {
+          		if (valid & BIT(i)) {
+          			pos += scnprintf(buf + pos, buflen - pos, "%s%s=%u",
+          					(first ? "" : ", "), param_name[i],
+          					current_req->reg[i]);
+          			first = false;
+          			if (aggr_vreg->regulator_type
+          				== RPMH_REGULATOR_TYPE_ARC
+          			    && i == RPMH_REGULATOR_REG_ARC_LEVEL)
+          				pos += scnprintf(buf + pos, buflen - pos,
+          					" (vlvl=%u)",
+          					aggr_vreg->level[current_req->reg[i]]);
+          		}
+          	}
+          
+          	pr_debug("%s\n", buf);
+          }
+          
+          /**
+           * rpmh_regulator_handle_arc_enable() - handle masking of the voltage level
+           *		request based on the pseudo-enable value
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           * @req			Pointer to the newly aggregated request
+           *
+           * Return: none
+           */
+          static void rpmh_regulator_handle_arc_enable(struct rpmh_aggr_vreg *aggr_vreg,
+          					     struct rpmh_regulator_request *req)
+          {
+          	if (aggr_vreg->regulator_type != RPMH_REGULATOR_TYPE_ARC)
+          		return;
+          
+          	/*
+          	 * Mask the voltage level if "off" level is supported and the regulator
+          	 * has not been enabled.
+          	 */
+          	if (aggr_vreg->level[0] == RPMH_REGULATOR_LEVEL_OFF) {
+          		if (req->valid & BIT(RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE)) {
+          			if (!req->reg[RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE])
+          				req->reg[RPMH_REGULATOR_REG_ARC_LEVEL] = 0;
+          		} else {
+          			/* Invalidate voltage level if enable is invalid. */
+          			req->valid &= ~BIT(RPMH_REGULATOR_REG_ARC_LEVEL);
+          		}
+          	}
+          
+          	/*
+          	 * Mark the pseudo enable bit as invalid so that it is not accidentally
+          	 * included in an RPMh command.
+          	 */
+          	req->valid &= ~BIT(RPMH_REGULATOR_REG_ARC_PSEUDO_ENABLE);
+          }
+          
+          /**
+           * rpmh_regulator_aggregate_requests() - aggregate the requests from all
+           *		regulators associated with an RPMh resource
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           * @req_active:		Pointer to active set request output
+           * @req_sleep:		Pointer to sleep set request output
+           *
+           * This function aggregates the requests from the different regulators
+           * associated with the aggr_vreg resource independently in both the active set
+           * and sleep set.  The aggregated results are stored in req_active and
+           * req_sleep.
+           *
+           * Return: none
+           */
+          static void rpmh_regulator_aggregate_requests(struct rpmh_aggr_vreg *aggr_vreg,
+          				struct rpmh_regulator_request *req_active,
+          				struct rpmh_regulator_request *req_sleep)
+          {
+          	int i, j, max_reg_index;
+          
+          	max_reg_index = rpmh_regulator_get_max_reg_index(aggr_vreg);
+          	/*
+          	 * Perform max aggregration of each register value across all regulators
+          	 * which use this RPMh resource.
+          	 */
+          	for (i = 0; i < aggr_vreg->vreg_count; i++) {
+          		if (aggr_vreg->vreg[i].set_active) {
+          			for (j = 0; j < max_reg_index; j++)
+          				req_active->reg[j] = max(req_active->reg[j],
+          						aggr_vreg->vreg[i].req.reg[j]);
+          			req_active->valid |= aggr_vreg->vreg[i].req.valid;
+          		}
+          		if (aggr_vreg->vreg[i].set_sleep) {
+          			for (j = 0; j < max_reg_index; j++)
+          				req_sleep->reg[j] = max(req_sleep->reg[j],
+          						aggr_vreg->vreg[i].req.reg[j]);
+          			req_sleep->valid |= aggr_vreg->vreg[i].req.valid;
+          		}
+          	}
+          
+          	rpmh_regulator_handle_arc_enable(aggr_vreg, req_active);
+          	rpmh_regulator_handle_arc_enable(aggr_vreg, req_sleep);
+          }
+          
+          /**
+           * rpmh_regulator_send_aggregate_requests() - aggregate the requests from all
+           *		regulators associated with an RPMh resource and send the request
+           *		to RPMh
+           * @vreg:		Pointer to the RPMh regulator
+           *
+           * This function aggregates the requests from the different regulators
+           * associated with the aggr_vreg resource independently in both the active set
+           * and sleep set.  The requests are only sent for the sleep set if they differ,
+           * or have differed in the past, from those of the active set.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int
+          rpmh_regulator_send_aggregate_requests(struct rpmh_vreg *vreg)
+          {
+          	struct rpmh_aggr_vreg *aggr_vreg = vreg->aggr_vreg;
+          	struct rpmh_regulator_request req_active = { {0} };
+          	struct rpmh_regulator_request req_sleep = { {0} };
+          	struct tcs_cmd cmd[RPMH_REGULATOR_REG_MAX] = { {0} };
+          	bool sleep_set_differs = aggr_vreg->sleep_request_sent;
+          	bool wait_for_ack = aggr_vreg->always_wait_for_ack
+          				|| aggr_vreg->next_wait_for_ack;
+          	bool resend_active = false;
+          	int i, j, max_reg_index, rc;
+          	enum rpmh_state state;
+          	u32 sent_mask;
+          
+          	max_reg_index = rpmh_regulator_get_max_reg_index(aggr_vreg);
+          
+          	rpmh_regulator_aggregate_requests(aggr_vreg, &req_active, &req_sleep);
+          
+          	/*
+          	 * Check if the aggregated sleep set parameter values differ from the
+          	 * aggregated active set parameter values.
+          	 */
+          	if (!aggr_vreg->sleep_request_sent) {
+          		for (i = 0; i < max_reg_index; i++) {
+          			if ((req_active.reg[i] != req_sleep.reg[i])
+          			    && (req_sleep.valid & BIT(i))) {
+          				sleep_set_differs = true;
+          				/*
+          				 * Resend full active set request so that
+          				 * all parameters are specified in the wake-only
+          				 * state request.
+          				 */
+          				resend_active = true;
+          				break;
+          			}
+          		}
+          	}
+          
+          	if (sleep_set_differs) {
+          		/*
+          		 * Generate an rpmh command consisting of only those registers
+          		 * which have new values or which have never been touched before
+          		 * (i.e. those that were previously not valid).
+          		 */
+          		sent_mask = 0;
+          		for (i = 0, j = 0; i < max_reg_index; i++) {
+          			if ((req_sleep.valid & BIT(i))
+          			    && (!(aggr_vreg->aggr_req_sleep.valid & BIT(i))
+          				|| aggr_vreg->aggr_req_sleep.reg[i]
+          					!= req_sleep.reg[i])) {
+          				cmd[j].addr = aggr_vreg->addr + i * 4;
+          				cmd[j].data = req_sleep.reg[i];
+          				j++;
+          				sent_mask |= BIT(i);
+          			}
+          		}
+          
+          		/* Send the rpmh command if any register values differ. */
+          		if (j > 0) {
+          			rc = rpmh_write_async(aggr_vreg->dev,
+          					RPMH_SLEEP_STATE, cmd, j);
+          			if (rc) {
+          				aggr_vreg_err(aggr_vreg, "sleep state rpmh_write_async() failed, rc=%d\n",
+          					rc);
+          				return rc;
+          			}
+          			rpmh_regulator_req(vreg, &req_sleep,
+          				&aggr_vreg->aggr_req_sleep,
+          				sent_mask,
+          				RPMH_SLEEP_STATE);
+          			aggr_vreg->sleep_request_sent = true;
+          			aggr_vreg->aggr_req_sleep = req_sleep;
+          		}
+          	}
+          
+          	/*
+          	 * Generate an rpmh command consisting of only those registers
+          	 * which have new values or which have never been touched before
+          	 * (i.e. those that were previously not valid).
+          	 */
+          	sent_mask = 0;
+          	for (i = 0, j = 0; i < max_reg_index; i++) {
+          		if ((req_active.valid & BIT(i))
+          		    && (!(aggr_vreg->aggr_req_active.valid & BIT(i))
+          			|| aggr_vreg->aggr_req_active.reg[i]
+          				!= req_active.reg[i] || resend_active)) {
+          			cmd[j].addr = aggr_vreg->addr + i * 4;
+          			cmd[j].data = req_active.reg[i];
+          			cmd[j].wait = sleep_set_differs;
+          			j++;
+          			sent_mask |= BIT(i);
+          
+          			/*
+          			 * Must wait for ACK from RPMh if power state is
+          			 * increasing
+          			 */
+          			if (req_active.reg[i]
+          			    > aggr_vreg->aggr_req_active.reg[i])
+          				wait_for_ack = true;
+          		}
+          	}
+          
+          	/* Send the rpmh command if any register values differ. */
+          	if (j > 0) {
+          		if (sleep_set_differs) {
+          			state = RPMH_WAKE_ONLY_STATE;
+          			rc = rpmh_write_async(aggr_vreg->dev, state, cmd, j);
+          			if (rc) {
+          				aggr_vreg_err(aggr_vreg, "%s state rpmh_write_async() failed, rc=%d\n",
+          					rpmh_regulator_state_names[state], rc);
+          				return rc;
+          			}
+          			rpmh_regulator_req(vreg, &req_active,
+          				&aggr_vreg->aggr_req_active, sent_mask, state);
+          			for (i = 0; i < j; i++)
+          				cmd[j].wait = false;
+          		}
+          
+          		state = RPMH_ACTIVE_ONLY_STATE;
+          		if (wait_for_ack)
+          			rc = rpmh_write(aggr_vreg->dev, state, cmd, j);
+          		else
+          			rc = rpmh_write_async(aggr_vreg->dev, state,
+          						cmd, j);
+          		if (rc) {
+          			aggr_vreg_err(aggr_vreg, "%s state rpmh_write() failed, rc=%d\n",
+          				rpmh_regulator_state_names[state], rc);
+          			return rc;
+          		}
+          		rpmh_regulator_req(vreg, &req_active,
+          				&aggr_vreg->aggr_req_active, sent_mask, state);
+          
+          		aggr_vreg->aggr_req_active = req_active;
+          		aggr_vreg->next_wait_for_ack = false;
+          	}
+          
+          	return 0;
+          }
+          
+          /**
+           * rpmh_regulator_set_reg() - set a register value within the request for an
+           *		RPMh regulator and return the previous value
+           * @vreg:		Pointer to the RPMh regulator
+           * @reg_index:		Index of the register value to update
+           * @value:		New register value to set
+           *
+           * Return: old register value
+           */
+          static u32 rpmh_regulator_set_reg(struct rpmh_vreg *vreg, int reg_index,
+          				u32 value)
+          {
+          	u32 old_value;
+          
+          	old_value = vreg->req.reg[reg_index];
+          	vreg->req.reg[reg_index] = value;
+          	vreg->req.valid |= BIT(reg_index);
+          
+          	return old_value;
+          }
+          
+          /**
+           * rpmh_regulator_check_param_max() - sets if the next request must wait for
+           *		an ACK based on the previously sent reg[index] value and the new
+           *		max value
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           * @index:		Register index
+           * @new_max:		Newly requested maximum allowed value for the parameter
+           *
+           * This function is used to handle the case when a consumer makes a new
+           * (min_uv, max_uv) range request in which the new max_uv is lower than the
+           * previously requested min_uv.  In this case, the driver must wait for an ACK
+           * from RPMh to ensure that the voltage has completed reducing to the new min_uv
+           * value since the consumer cannot operate at the old min_uv value.
+           *
+           * Return: none
+           */
+          static void rpmh_regulator_check_param_max(struct rpmh_aggr_vreg *aggr_vreg,
+          					int index, u32 new_max)
+          {
+          	if ((aggr_vreg->aggr_req_active.valid & BIT(index))
+          	    && aggr_vreg->aggr_req_active.reg[index] > new_max)
+          		aggr_vreg->next_wait_for_ack = true;
+          }
+          
+          /**
+           * rpmh_regulator_is_enabled() - return the enable state of the RPMh
+           *		regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each rpmh-regulator device.
+           *
+           * Note that for ARC resources, this value is effectively a flag indicating if
+           * the requested voltage level is masked or unmasked since "disabled" = voltage
+           * level 0 (if supported).
+           *
+           * Return: true if regulator is enabled, false if regulator is disabled
+           */
+          static int rpmh_regulator_is_enabled(struct regulator_dev *rdev)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          
+          	return !!vreg->req.reg[RPMH_REGULATOR_REG_ENABLE];
+          }
+          
+          /**
+           * rpmh_regulator_enable() - enable the RPMh regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each rpmh-regulator device.
+           *
+           * Note that for ARC devices the enable state is handled via the voltage level
+           * parameter.  Therefore, this enable value effectively masks or unmasks the
+           * enabled voltage level.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_enable(struct regulator_dev *rdev)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	u32 prev_enable;
+          	int rc;
+          
+          	mutex_lock(&vreg->aggr_vreg->lock);
+          
+          	prev_enable
+          	       = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ENABLE, 1);
+          
+          	rc = rpmh_regulator_send_aggregate_requests(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "enable failed, rc=%d\n", rc);
+          		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ENABLE,
+          					prev_enable);
+          	}
+          
+          	mutex_unlock(&vreg->aggr_vreg->lock);
+          
+          	return rc;
+          }
+          
+          /**
+           * rpmh_regulator_disable() - disable the RPMh regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each rpmh-regulator device.
+           *
+           * Note that for ARC devices the enable state is handled via the voltage level
+           * parameter.  Therefore, this enable value effectively masks or unmasks the
+           * enabled voltage level.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_disable(struct regulator_dev *rdev)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	u32 prev_enable;
+          	int rc;
+          
+          	mutex_lock(&vreg->aggr_vreg->lock);
+          
+          	prev_enable
+          	       = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ENABLE, 0);
+          
+          	rc = rpmh_regulator_send_aggregate_requests(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "disable failed, rc=%d\n", rc);
+          		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ENABLE,
+          					prev_enable);
+          	}
+          
+          	mutex_unlock(&vreg->aggr_vreg->lock);
+          
+          	return rc;
+          }
+          
+          /**
+           * rpmh_regulator_vrm_set_voltage() - set the voltage of the VRM rpmh-regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           * @min_uv:		New voltage in microvolts to set
+           * @max_uv:		Maximum voltage in microvolts allowed
+           * @selector:		Unused
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each VRM rpmh-regulator device.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_vrm_set_voltage(struct regulator_dev *rdev,
+          				int min_uv, int max_uv, unsigned int *selector)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	u32 prev_voltage;
+          	int mv;
+          	int rc = 0;
+          
+          	mv = DIV_ROUND_UP(min_uv, 1000);
+          	if (mv * 1000 > max_uv) {
+          		vreg_err(vreg, "no set points available in range %d-%d uV\n",
+          			min_uv, max_uv);
+          		return -EINVAL;
+          	}
+          
+          	mutex_lock(&vreg->aggr_vreg->lock);
+          
+          	prev_voltage
+          	     = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_VRM_VOLTAGE, mv);
+          	rpmh_regulator_check_param_max(vreg->aggr_vreg,
+          				RPMH_REGULATOR_REG_VRM_VOLTAGE, max_uv);
+          
+          	rc = rpmh_regulator_send_aggregate_requests(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "set voltage=%d mV failed, rc=%d\n", mv, rc);
+          		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_VRM_VOLTAGE,
+          					prev_voltage);
+          	}
+          
+          	mutex_unlock(&vreg->aggr_vreg->lock);
+          
+          	return rc;
+          }
+          
+          /**
+           * rpmh_regulator_vrm_get_voltage() - get the voltage of the VRM rpmh-regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each VRM rpmh-regulator device.
+           *
+           * Return: regulator voltage in microvolts
+           */
+          static int rpmh_regulator_vrm_get_voltage(struct regulator_dev *rdev)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	int uv;
+          
+          	uv = vreg->req.reg[RPMH_REGULATOR_REG_VRM_VOLTAGE] * 1000;
+          	if (uv == 0)
+          		uv = VOLTAGE_UNKNOWN;
+          
+          	return uv;
+          }
+          
+          /**
+           * rpmh_regulator_vrm_set_mode_index() - set the mode of a VRM regulator to the
+           *		mode mapped to mode_index
+           * @vreg:		Pointer to the RPMh regulator
+           * @mode_index:		Index into aggr_vreg->mode[] array
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_vrm_set_mode_index(struct rpmh_vreg *vreg,
+          					     int mode_index)
+          {
+          	u32 prev_mode;
+          	int rc;
+          
+          	mutex_lock(&vreg->aggr_vreg->lock);
+          
+          	prev_mode = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_VRM_MODE,
+          				vreg->aggr_vreg->mode[mode_index].pmic_mode);
+          
+          	rc = rpmh_regulator_send_aggregate_requests(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "set mode=%u failed, rc=%d\n",
+          			vreg->req.reg[RPMH_REGULATOR_REG_VRM_MODE],
+          			rc);
+          		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_VRM_MODE,
+          					prev_mode);
+          	} else {
+          		vreg->mode_index = mode_index;
+          	}
+          
+          	mutex_unlock(&vreg->aggr_vreg->lock);
+          
+          	return rc;
+          }
+          
+          /**
+           * rpmh_regulator_vrm_set_mode() - set the mode of the VRM rpmh-regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           * @mode:		The regulator framework mode to set
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each VRM rpmh-regulator device.
+           *
+           * This function sets the PMIC mode corresponding to the specified framework
+           * mode.  The set of PMIC modes allowed is defined in device tree for a given
+           * RPMh regulator resource.  The full mapping from generic modes to PMIC modes
+           * and framework modes is defined in the rpmh_regulator_mode_map[] array.  The
+           * RPMh resource specific mapping is defined in the aggr_vreg->mode[] array.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_vrm_set_mode(struct regulator_dev *rdev,
+          					unsigned int mode)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	int i;
+          
+          	for (i = 0; i < vreg->aggr_vreg->mode_count; i++)
+          		if (vreg->aggr_vreg->mode[i].framework_mode == mode)
+          			break;
+          	if (i >= vreg->aggr_vreg->mode_count) {
+          		vreg_err(vreg, "invalid mode=%u\n", mode);
+          		return -EINVAL;
+          	}
+          
+          	return rpmh_regulator_vrm_set_mode_index(vreg, i);
+          }
+          
+          /**
+           * rpmh_regulator_vrm_get_mode() - get the mode of the VRM rpmh-regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each VRM rpmh-regulator device.
+           *
+           * Return: the regulator framework mode of the regulator
+           */
+          static unsigned int rpmh_regulator_vrm_get_mode(struct regulator_dev *rdev)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          
+          	return vreg->aggr_vreg->mode[vreg->mode_index].framework_mode;
+          }
+          
+          /**
+           * rpmh_regulator_vrm_set_load() - set the PMIC mode based upon the maximum load
+           *		required from the VRM rpmh-regulator
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           * @load_ua:		Maximum current required from all consumers in microamps
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each VRM rpmh-regulator device.
+           *
+           * This function sets the mode of the regulator to that which has the highest
+           * min support load less than or equal to load_ua.  Example:
+           *	mode_count = 3
+           *	mode[].min_load_ua = 0, 100000, 6000000
+           *
+           *	load_ua = 10000   --> mode_index = 0
+           *	load_ua = 250000  --> mode_index = 1
+           *	load_ua = 7000000 --> mode_index = 2
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_vrm_set_load(struct regulator_dev *rdev, int load_ua)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	int i;
+          
+          	/* No need to check element 0 as it will be the default. */
+          	for (i = vreg->aggr_vreg->mode_count - 1; i > 0; i--)
+          		if (vreg->aggr_vreg->mode[i].min_load_ua <= load_ua)
+          			break;
+          
+          	return rpmh_regulator_vrm_set_mode_index(vreg, i);
+          }
+          
+          /**
+           * rpmh_regulator_arc_set_voltage_sel() - set the voltage level of the ARC
+           *		rpmh-regulator device
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           * @selector:		ARC voltage level to set
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each ARC rpmh-regulator device.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_arc_set_voltage_sel(struct regulator_dev *rdev,
+          						unsigned int selector)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          	u32 prev_level;
+          	int rc;
+          
+          	mutex_lock(&vreg->aggr_vreg->lock);
+          
+          	prev_level = rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ARC_LEVEL,
+          						selector);
+          
+          	rc = rpmh_regulator_send_aggregate_requests(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "set level=%d failed, rc=%d\n",
+          			vreg->req.reg[RPMH_REGULATOR_REG_ARC_LEVEL],
+          			rc);
+          		rpmh_regulator_set_reg(vreg, RPMH_REGULATOR_REG_ARC_LEVEL,
+          					prev_level);
+          	}
+          
+          	mutex_unlock(&vreg->aggr_vreg->lock);
+          
+          	return rc;
+          }
+          
+          /**
+           * rpmh_regulator_arc_get_voltage_sel() - get the voltage level of the ARC
+           *		rpmh-regulator device
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each ARC rpmh-regulator device.
+           *
+           * Return: ARC voltage level
+           */
+          static int rpmh_regulator_arc_get_voltage_sel(struct regulator_dev *rdev)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          
+          	return vreg->req.reg[RPMH_REGULATOR_REG_ARC_LEVEL];
+          }
+          
+          /**
+           * rpmh_regulator_arc_list_voltage() - return the consumer voltage level mapped
+           *		to a given ARC voltage level
+           * @rdev:		Regulator device pointer for the rpmh-regulator
+           * @selector:		ARC voltage level
+           *
+           * This function is passed as a callback function into the regulator ops that
+           * are registered for each ARC rpmh-regulator device.
+           *
+           * Data ranges:
+           * ARC voltage level:      0 - 15 (fixed in hardware)
+           * Consumer voltage level: 1 - 513 (could be expanded to larger values)
+           *
+           * Return: consumer voltage level
+           */
+          static int rpmh_regulator_arc_list_voltage(struct regulator_dev *rdev,
+          						unsigned int selector)
+          {
+          	struct rpmh_vreg *vreg = rdev_get_drvdata(rdev);
+          
+          	if (selector >= vreg->aggr_vreg->level_count)
+          		return 0;
+          
+          	return vreg->aggr_vreg->level[selector];
+          }
+          
+          static const struct regulator_ops rpmh_regulator_vrm_ops = {
+          	.enable			= rpmh_regulator_enable,
+          	.disable		= rpmh_regulator_disable,
+          	.is_enabled		= rpmh_regulator_is_enabled,
+          	.set_voltage		= rpmh_regulator_vrm_set_voltage,
+          	.get_voltage		= rpmh_regulator_vrm_get_voltage,
+          	.set_mode		= rpmh_regulator_vrm_set_mode,
+          	.get_mode		= rpmh_regulator_vrm_get_mode,
+          	.set_load		= rpmh_regulator_vrm_set_load,
+          };
+          
+          static const struct regulator_ops rpmh_regulator_arc_ops = {
+          	.enable			= rpmh_regulator_enable,
+          	.disable		= rpmh_regulator_disable,
+          	.is_enabled		= rpmh_regulator_is_enabled,
+          	.set_voltage_sel	= rpmh_regulator_arc_set_voltage_sel,
+          	.get_voltage_sel	= rpmh_regulator_arc_get_voltage_sel,
+          	.list_voltage		= rpmh_regulator_arc_list_voltage,
+          };
+          
+          static const struct regulator_ops rpmh_regulator_xob_ops = {
+          	.enable			= rpmh_regulator_enable,
+          	.disable		= rpmh_regulator_disable,
+          	.is_enabled		= rpmh_regulator_is_enabled,
+          };
+          
+          static const struct regulator_ops *rpmh_regulator_ops[] = {
+          	[RPMH_REGULATOR_TYPE_VRM]	= &rpmh_regulator_vrm_ops,
+          	[RPMH_REGULATOR_TYPE_ARC]	= &rpmh_regulator_arc_ops,
+          	[RPMH_REGULATOR_TYPE_XOB]	= &rpmh_regulator_xob_ops,
+          };
+          
+          /**
+           * rpmh_regulator_load_arc_level_mapping() - load the RPMh ARC resource's
+           *		voltage level mapping from command db
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           *
+           * The set of supported RPMH_REGULATOR_LEVEL_* voltage levels (0 - ~512) that
+           * map to ARC operating levels (0 - 15) is defined in aux data per ARC resource
+           * in the command db SMEM data structure.  It is in a u16 array with 1 to 16
+           * elements.  Note that the aux data array may be zero padded at the end for
+           * data alignment purposes.  Such padding entries are invalid and must be
+           * ignored.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int
+          rpmh_regulator_load_arc_level_mapping(struct rpmh_aggr_vreg *aggr_vreg)
+          {
+          	int i, j;
+          	int rc = 0;
+          	size_t len;
+          	const u8 *aux;
+          
+          	aux = cmd_db_read_aux_data(aggr_vreg->resource_name, &len);
+          	if (IS_ERR(aux)) {
+          		rc = PTR_ERR(aux);
+          		aggr_vreg_err(aggr_vreg, "could not get ARC aux data, rc=%d\n",
+          			rc);
+          		return rc;
+          	} else if (len == 0) {
+          		aggr_vreg_err(aggr_vreg, "ARC level mapping data missing in command db\n");
+          		return -EINVAL;
+          	} else if (len > RPMH_ARC_MAX_LEVELS * RPMH_ARC_LEVEL_SIZE) {
+          		aggr_vreg_err(aggr_vreg, "more ARC levels defined than allowed: %d > %d\n",
+          			(int)len, RPMH_ARC_MAX_LEVELS * RPMH_ARC_LEVEL_SIZE);
+          		return -EINVAL;
+          	} else if (len % RPMH_ARC_LEVEL_SIZE) {
+          		aggr_vreg_err(aggr_vreg, "invalid ARC aux data size: %d\n",
+          			(int)len);
+          		return -EINVAL;
+          	}
+          
+          	aggr_vreg->level_count = len / RPMH_ARC_LEVEL_SIZE;
+          	for (i = 0; i < aggr_vreg->level_count; i++) {
+          		for (j = 0; j < RPMH_ARC_LEVEL_SIZE; j++)
+          			aggr_vreg->level[i] |=
+          				aux[i * RPMH_ARC_LEVEL_SIZE + j] << (8 * j);
+          		/*
+          		 * The AUX data may be zero padded.  These 0 valued entries at
+          		 * the end of the map must be ignored.
+          		 */
+          		if (i > 0 && aggr_vreg->level[i] == 0) {
+          			aggr_vreg->level_count = i;
+          			break;
+          		}
+          		aggr_vreg_debug(aggr_vreg, "ARC hlvl=%2d --> vlvl=%4u\n",
+          				i, aggr_vreg->level[i]);
+          	}
+          
+          	return rc;
+          
+          }
+          
+          /**
+           * rpmh_regulator_parse_vrm_modes() - parse the supported mode configurations
+           *		for a VRM RPMh resource from device tree
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           *
+           * This function initializes the mode[] array of aggr_vreg based upon the values
+           * of optional device tree properties.
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_parse_vrm_modes(struct rpmh_aggr_vreg *aggr_vreg)
+          {
+          	struct device_node *node = aggr_vreg->dev->of_node;
+          	const char *type = "";
+          	const struct rpmh_regulator_mode *map;
+          	const char *prop;
+          	int i, len, rc;
+          	u32 *buf;
+          
+          	aggr_vreg->regulator_hw_type = RPMH_REGULATOR_HW_TYPE_UNKNOWN;
+          
+          	/* qcom,regulator-type is optional */
+          	prop = "qcom,regulator-type";
+          	if (!of_find_property(node, prop, &len))
+          		return 0;
+          
+          	rc = of_property_read_string(node, prop, &type);
+          	if (rc) {
+          		aggr_vreg_err(aggr_vreg, "unable to read %s, rc=%d\n",
+          				prop, rc);
+          		return rc;
+          	}
+          
+          	if (!strcmp(type, "pmic4-ldo")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC4_LDO;
+          	} else if (!strcmp(type, "pmic4-hfsmps")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC4_HFSMPS;
+          	} else if (!strcmp(type, "pmic4-ftsmps")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC4_FTSMPS;
+          	} else if (!strcmp(type, "pmic4-bob")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC4_BOB;
+          	} else if (!strcmp(type, "pmic5-ldo")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC5_LDO;
+          	} else if (!strcmp(type, "pmic5-hfsmps")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC5_HFSMPS;
+          	} else if (!strcmp(type, "pmic5-ftsmps")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC5_FTSMPS;
+          	} else if (!strcmp(type, "pmic5-bob")) {
+          		aggr_vreg->regulator_hw_type
+          			= RPMH_REGULATOR_HW_TYPE_PMIC5_BOB;
+          	} else {
+          		aggr_vreg_err(aggr_vreg, "unknown %s = %s\n",
+          				prop, type);
+          		return -EINVAL;
+          	}
+          
+          	map = rpmh_regulator_mode_map[aggr_vreg->regulator_hw_type];
+          
+          	/* qcom,supported-modes is optional */
+          	prop = "qcom,supported-modes";
+          	if (!of_find_property(node, prop, &len))
+          		return 0;
+          
+          	len /= sizeof(u32);
+          	aggr_vreg->mode = devm_kcalloc(aggr_vreg->dev, len,
+          					sizeof(*aggr_vreg->mode), GFP_KERNEL);
+          	if (!aggr_vreg->mode)
+          		return -ENOMEM;
+          	aggr_vreg->mode_count = len;
+          
+          
+          	buf = kcalloc(len, sizeof(*buf), GFP_KERNEL);
+          	if (!buf)
+          		return -ENOMEM;
+          
+          	rc = of_property_read_u32_array(node, prop, buf, len);
+          	if (rc) {
+          		aggr_vreg_err(aggr_vreg, "unable to read %s, rc=%d\n",
+          			prop, rc);
+          		goto done;
+          	}
+          
+          	for (i = 0; i < len; i++) {
+          		if (buf[i] >= RPMH_REGULATOR_MODE_COUNT) {
+          			aggr_vreg_err(aggr_vreg, "element %d of %s = %u is invalid\n",
+          				i, prop, buf[i]);
+          			rc = -EINVAL;
+          			goto done;
+          		}
+          
+          		if (!map[buf[i]].framework_mode) {
+          			aggr_vreg_err(aggr_vreg, "element %d of %s = %u is invalid for regulator type = %s\n",
+          				i, prop, buf[i], type);
+          			rc = -EINVAL;
+          			goto done;
+          		}
+          
+          		aggr_vreg->mode[i].pmic_mode = map[buf[i]].pmic_mode;
+          		aggr_vreg->mode[i].framework_mode = map[buf[i]].framework_mode;
+          
+          		if (i > 0 && aggr_vreg->mode[i].pmic_mode
+          				<= aggr_vreg->mode[i - 1].pmic_mode) {
+          			aggr_vreg_err(aggr_vreg, "%s elements are not in ascending order\n",
+          				prop);
+          			rc = -EINVAL;
+          			goto done;
+          		}
+          	}
+          
+          	prop = "qcom,mode-threshold-currents";
+          
+          	rc = of_property_read_u32_array(node, prop, buf, len);
+          	if (rc) {
+          		aggr_vreg_err(aggr_vreg, "unable to read %s, rc=%d\n",
+          			prop, rc);
+          		goto done;
+          	}
+          
+          	for (i = 0; i < len; i++) {
+          		aggr_vreg->mode[i].min_load_ua = buf[i];
+          
+          		if (i > 0 && aggr_vreg->mode[i].min_load_ua
+          				<= aggr_vreg->mode[i - 1].min_load_ua) {
+          			aggr_vreg_err(aggr_vreg, "%s elements are not in ascending order\n",
+          				prop);
+          			rc = -EINVAL;
+          			goto done;
+          		}
+          	}
+          
+          done:
+          	kfree(buf);
+          	return rc;
+          }
+          
+          /**
+           * rpmh_regulator_allocate_vreg() - allocate space for the regulators associated
+           *		with the RPMh regulator resource and initialize important
+           *		pointers for each regulator
+           * @aggr_vreg:		Pointer to the aggregated rpmh regulator resource
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_allocate_vreg(struct rpmh_aggr_vreg *aggr_vreg)
+          {
+          	struct device_node *node;
+          	int i, rc;
+          
+          	aggr_vreg->vreg_count = 0;
+          
+          	for_each_available_child_of_node(aggr_vreg->dev->of_node, node) {
+          		/* Skip child nodes handled by other drivers. */
+          		if (of_find_property(node, "compatible", NULL))
+          			continue;
+          		aggr_vreg->vreg_count++;
+          	}
+          
+          	if (aggr_vreg->vreg_count == 0) {
+          		aggr_vreg_err(aggr_vreg, "could not find any regulator subnodes\n");
+          		return -ENODEV;
+          	}
+          
+          	aggr_vreg->vreg = devm_kcalloc(aggr_vreg->dev, aggr_vreg->vreg_count,
+          			sizeof(*aggr_vreg->vreg), GFP_KERNEL);
+          	if (!aggr_vreg->vreg)
+          		return -ENOMEM;
+          
+          	i = 0;
+          	for_each_available_child_of_node(aggr_vreg->dev->of_node, node) {
+          		/* Skip child nodes handled by other drivers. */
+          		if (of_find_property(node, "compatible", NULL))
+          			continue;
+          
+          		aggr_vreg->vreg[i].of_node = node;
+          		aggr_vreg->vreg[i].aggr_vreg = aggr_vreg;
+          
+          		rc = of_property_read_string(node, "regulator-name",
+          						&aggr_vreg->vreg[i].rdesc.name);
+          		if (rc) {
+          			aggr_vreg_err(aggr_vreg, "could not read regulator-name property, rc=%d\n",
+          				rc);
+          			return rc;
+          		}
+          
+          		i++;
+          	}
+          
+          	return 0;
+          }
+          
+          /**
+           * rpmh_regulator_load_default_parameters() - initialize the RPMh resource
+           *		request for this regulator based on optional device tree
+           *		properties
+           * @vreg:		Pointer to the RPMh regulator
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_load_default_parameters(struct rpmh_vreg *vreg)
+          {
+          	enum rpmh_regulator_type type = vreg->aggr_vreg->regulator_type;
+          	const struct rpmh_regulator_mode *map;
+          	const char *prop;
+          	int i, rc;
+          	u32 temp;
+          
+          	if (type == RPMH_REGULATOR_TYPE_ARC) {
+          		prop = "qcom,init-voltage-level";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc) {
+          			for (i = 0; i < vreg->aggr_vreg->level_count; i++)
+          				if (temp <= vreg->aggr_vreg->level[i])
+          					break;
+          			if (i < vreg->aggr_vreg->level_count) {
+          				rpmh_regulator_set_reg(vreg,
+          					RPMH_REGULATOR_REG_ARC_LEVEL, i);
+          			} else {
+          				vreg_err(vreg, "%s=%u is invalid\n",
+          					prop, temp);
+          				return -EINVAL;
+          			}
+          		}
+          
+          		prop = "qcom,min-dropout-voltage-level";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc)
+          			vreg->rdesc.min_dropout_uV = temp;
+          	} else if (type == RPMH_REGULATOR_TYPE_VRM) {
+          		prop = "qcom,init-enable";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc)
+          			rpmh_regulator_set_reg(vreg,
+          						RPMH_REGULATOR_REG_VRM_ENABLE,
+          						!!temp);
+          
+          		prop = "qcom,init-voltage";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc) {
+          			if (temp < RPMH_VRM_MIN_UV || temp > RPMH_VRM_MAX_UV) {
+          				vreg_err(vreg, "%s=%u is invalid\n",
+          					prop, temp);
+          				return -EINVAL;
+          			}
+          			rpmh_regulator_set_reg(vreg,
+          						RPMH_REGULATOR_REG_VRM_VOLTAGE,
+          						temp / 1000);
+          		}
+          
+          		prop = "qcom,init-mode";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc) {
+          			if (temp >= RPMH_REGULATOR_MODE_COUNT) {
+          				vreg_err(vreg, "%s=%u is invalid\n",
+          					prop, temp);
+          				return -EINVAL;
+          			} else if (vreg->aggr_vreg->regulator_hw_type
+          					== RPMH_REGULATOR_HW_TYPE_UNKNOWN) {
+          				vreg_err(vreg, "qcom,regulator-type missing so %s cannot be used\n",
+          					prop);
+          				return -EINVAL;
+          			}
+          
+          			map = rpmh_regulator_mode_map[
+          					vreg->aggr_vreg->regulator_hw_type];
+          			if (!map[temp].framework_mode) {
+          				vreg_err(vreg, "%s=%u is not supported by type = %d\n",
+          					prop, temp,
+          					vreg->aggr_vreg->regulator_hw_type);
+          				return -EINVAL;
+          			}
+          
+          			rpmh_regulator_set_reg(vreg,
+          						RPMH_REGULATOR_REG_VRM_MODE,
+          						map[temp].pmic_mode);
+          			for (i = 0; i < vreg->aggr_vreg->mode_count; i++) {
+          				if (vreg->aggr_vreg->mode[i].pmic_mode
+          				    == map[temp].pmic_mode) {
+          					vreg->mode_index = i;
+          					break;
+          				}
+          			}
+          		}
+          
+          		prop = "qcom,init-headroom-voltage";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc) {
+          			if (temp < RPMH_VRM_HEADROOM_MIN_UV ||
+          			    temp > RPMH_VRM_HEADROOM_MAX_UV) {
+          				vreg_err(vreg, "%s=%u is invalid\n",
+          					prop, temp);
+          				return -EINVAL;
+          			}
+          			rpmh_regulator_set_reg(vreg,
+          						RPMH_REGULATOR_REG_VRM_HEADROOM,
+          						temp / 1000);
+          		}
+          
+          		prop = "qcom,min-dropout-voltage";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc)
+          			vreg->rdesc.min_dropout_uV = temp;
+          	} else if (type == RPMH_REGULATOR_TYPE_XOB) {
+          		prop = "qcom,init-enable";
+          		rc = of_property_read_u32(vreg->of_node, prop, &temp);
+          		if (!rc)
+          			rpmh_regulator_set_reg(vreg,
+          						RPMH_REGULATOR_REG_XOB_ENABLE,
+          						!!temp);
+          	}
+          
+          	return 0;
+          }
+          
+          /**
+           * rpmh_regulator_init_vreg_supply() - initialize the regulator's parent supply
+           *		mapping based on optional DT parent supply property
+           * @vreg:		Pointer to the RPMh regulator
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_init_vreg_supply(struct rpmh_vreg *vreg)
+          {
+          	char *buf;
+          	size_t len;
+          
+          	len = strlen(vreg->rdesc.name) + 16;
+          	buf = kzalloc(len, GFP_KERNEL);
+          	if (!buf)
+          		return -ENOMEM;
+          	scnprintf(buf, len, "%s-parent-supply", vreg->rdesc.name);
+
+          	/* C18: parent-supply dependency chain BROKEN (no set_supply) */
+          	{
+          		pr_info("[C18-NOPARENT] skip parent-supply for %s (resource %s)\n",
+          			 vreg->rdesc.name, vreg->aggr_vreg->resource_name);
+          		kfree(buf);
+          		return 0; /* never set rdesc.supply_name -> set_supply skipped */
+          	}
+          	if (of_find_property(vreg->aggr_vreg->dev->of_node, buf, NULL)) {
+          		kfree(buf);
+          
+          		buf = devm_kzalloc(vreg->aggr_vreg->dev, len, GFP_KERNEL);
+          		if (!buf)
+          			return -ENOMEM;
+          		scnprintf(buf, len, "%s-parent", vreg->rdesc.name);
+          
+          	} else {
+          		kfree(buf);
+          	}
+          
+          
+          	return 0;
+          }
+          
+          /**
+           * rpmh_regulator_init_vreg() - initialize all abbributes of an rpmh-regulator
+           * @vreg:		Pointer to the RPMh regulator
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_init_vreg(struct rpmh_vreg *vreg)
+          {
+          	struct device *dev = vreg->aggr_vreg->dev;
+          	enum rpmh_regulator_type type = vreg->aggr_vreg->regulator_type;
+          	struct regulator_config reg_config = {};
+          	struct regulator_init_data *init_data;
+          	struct regulator_ops *ops;
+          	int rc, i;
+          	u32 set;
+          
+          	ops = devm_kzalloc(dev, sizeof(*ops), GFP_KERNEL);
+          	if (!ops)
+          		return -ENOMEM;
+          
+          	*ops			= *rpmh_regulator_ops[type];
+          	vreg->rdesc.owner	= THIS_MODULE;
+          	vreg->rdesc.type	= REGULATOR_VOLTAGE;
+          	vreg->rdesc.ops		= ops;
+          
+          	init_data = of_get_regulator_init_data(dev,
+          						vreg->of_node, &vreg->rdesc);
+          	if (init_data == NULL)
+          		return -ENOMEM;
+          
+          	init_data->constraints.input_uV = init_data->constraints.max_uV;
+          	if (type == RPMH_REGULATOR_TYPE_VRM) {
+          		init_data->constraints.min_uV
+          			= max(init_data->constraints.min_uV, RPMH_VRM_MIN_UV);
+          		init_data->constraints.min_uV
+          			= min(init_data->constraints.min_uV, RPMH_VRM_MAX_UV);
+          		init_data->constraints.max_uV
+          			= max(init_data->constraints.max_uV, RPMH_VRM_MIN_UV);
+          		init_data->constraints.max_uV
+          			= min(init_data->constraints.max_uV, RPMH_VRM_MAX_UV);
+          	}
+          
+          	if (ops->set_voltage || ops->set_voltage_sel)
+          		init_data->constraints.valid_ops_mask
+          			|= REGULATOR_CHANGE_VOLTAGE;
+          
+          	if (type == RPMH_REGULATOR_TYPE_XOB
+          	    && init_data->constraints.min_uV == init_data->constraints.max_uV)
+          		vreg->rdesc.fixed_uV = init_data->constraints.min_uV;
+          
+          	if (vreg->aggr_vreg->mode_count) {
+          		init_data->constraints.valid_ops_mask
+          			|= REGULATOR_CHANGE_MODE | REGULATOR_CHANGE_DRMS;
+          		for (i = 0; i < vreg->aggr_vreg->mode_count; i++)
+          			init_data->constraints.valid_modes_mask
+          				|= vreg->aggr_vreg->mode[i].framework_mode;
+          	} else {
+          		ops->get_mode = NULL;
+          		ops->set_mode = NULL;
+          		ops->set_load = NULL;
+          	}
+          
+          	/*
+          	 * Remove enable state control if the ARC resource does not support the
+          	 * off level.
+          	 */
+          	if (type == RPMH_REGULATOR_TYPE_ARC
+          	    && vreg->aggr_vreg->level[0] != RPMH_REGULATOR_LEVEL_OFF) {
+          		ops->enable = NULL;
+          		ops->disable = NULL;
+          		ops->is_enabled = NULL;
+          	}
+          	if (ops->enable)
+          		init_data->constraints.valid_ops_mask
+          			|= REGULATOR_CHANGE_STATUS;
+          
+          	switch (type) {
+          	case RPMH_REGULATOR_TYPE_VRM:
+          		vreg->rdesc.n_voltages = 2;
+          		break;
+          	case RPMH_REGULATOR_TYPE_ARC:
+          		vreg->rdesc.n_voltages = vreg->aggr_vreg->level_count;
+          		break;
+          	case RPMH_REGULATOR_TYPE_XOB:
+          		vreg->rdesc.n_voltages = 1;
+          		break;
+          	default:
+          		return -EINVAL;
+          	}
+          
+          	rc = of_property_read_u32(vreg->of_node, "qcom,set", &set);
+          	if (rc) {
+          		vreg_err(vreg, "qcom,set property missing, rc=%d\n", rc);
+          		return rc;
+          	} else if (!(set & RPMH_REGULATOR_SET_ALL)) {
+          		vreg_err(vreg, "qcom,set=%u property is invalid\n", set);
+          		return rc;
+          	}
+          
+          	vreg->set_active = !!(set & RPMH_REGULATOR_SET_ACTIVE);
+          	vreg->set_sleep = !!(set & RPMH_REGULATOR_SET_SLEEP);
+          
+          	rc = rpmh_regulator_init_vreg_supply(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "unable to initialize regulator supply name, rc=%d\n",
+          			rc);
+          		return rc;
+          	}
+          
+          	reg_config.dev			= dev;
+          	reg_config.init_data		= init_data;
+          	reg_config.of_node		= vreg->of_node;
+          	reg_config.driver_data		= vreg;
+          
+          	rc = rpmh_regulator_load_default_parameters(vreg);
+          	if (rc) {
+          		vreg_err(vreg, "unable to load default parameters, rc=%d\n",
+          			rc);
+          		return rc;
+          	}
+          
+          	vreg->rdev = devm_regulator_register(dev, &vreg->rdesc, &reg_config);
+          	if (IS_ERR(vreg->rdev)) {
+          		rc = PTR_ERR(vreg->rdev);
+          		vreg->rdev = NULL;
+          		vreg_err(vreg, "devm_regulator_register() failed, rc=%d\n", rc);
+          		return rc;
+          	}
+          
+          	vreg_debug(vreg, "successfully registered; set=%s\n",
+          		vreg->set_active && vreg->set_sleep
+          			? "active + sleep"
+          			: vreg->set_active ? "active" : "sleep");
+          
+          	return rc;
+          }
+          
+          static const struct of_device_id rpmh_regulator_match_table[] = {
+          	{
+          		.compatible = "qcom,rpmh-vrm-regulator",
+          		.data = (void *)(uintptr_t)RPMH_REGULATOR_TYPE_VRM,
+          	},
+          	{
+          		.compatible = "qcom,rpmh-arc-regulator",
+          		.data = (void *)(uintptr_t)RPMH_REGULATOR_TYPE_ARC,
+          	},
+          	{
+          		.compatible = "qcom,rpmh-xob-regulator",
+          		.data = (void *)(uintptr_t)RPMH_REGULATOR_TYPE_XOB,
+          	},
+          	{}
+          };
+          
+          /**
+           * rpmh_regulator_probe() - probe an aggregated RPMh regulator resource and
+           *		register regulators for each of the regulator nodes associated
+           *		with it
+           * @pdev:		Pointer to the platform device of the aggregated rpmh
+           *			regulator resource
+           *
+           * Return: 0 on success, errno on failure
+           */
+          static int rpmh_regulator_probe(struct platform_device *pdev)
+          {
+          	struct device *dev = &pdev->dev;
+          	const struct of_device_id *match;
+          	struct rpmh_aggr_vreg *aggr_vreg;
+          	struct device_node *node;
+          	int rc, i, sid;
+          
+          	node = dev->of_node;
+          
+          	if (!node) {
+          		dev_err(dev, "Device tree node is missing\n");
+          		return -EINVAL;
+          	}
+          
+          	aggr_vreg = devm_kzalloc(dev, sizeof(*aggr_vreg), GFP_KERNEL);
+          	if (!aggr_vreg)
+          		return -ENOMEM;
+          
+          	aggr_vreg->dev = dev;
+          	mutex_init(&aggr_vreg->lock);
+          
+          	match = of_match_node(rpmh_regulator_match_table, node);
+          	if (match) {
+          		aggr_vreg->regulator_type = (uintptr_t)match->data;
+          	} else {
+          		dev_err(dev, "could not find compatible string match\n");
+          		return -ENODEV;
+          	}
+          
+          	rc = of_property_read_string(node, "qcom,resource-name",
+          				     &aggr_vreg->resource_name);
+          	if (rc) {
+          		dev_err(dev, "qcom,resource-name missing in DT node\n");
+          		return rc;
+          	}
+          
+          	pr_info("Querying cmd-db with: %s\n", aggr_vreg->resource_name);
+          	aggr_vreg->addr = cmd_db_read_addr(aggr_vreg->resource_name);
+          	if (!aggr_vreg->addr) {
+          		dev_warn(dev, "Skipping unavailable regulator %s (no cmd-db address)\n",
+          			      aggr_vreg->resource_name);
+          		return 0; /* C14: graceful skip; do not fail the whole provider */
+          	}
+          
+          	sid = cmd_db_read_slave_id(aggr_vreg->resource_name);
+          	if (sid < 0) {
+          		aggr_vreg_err(aggr_vreg, "could not find RPMh slave id for resource, rc=%d\n",
+          			sid);
+          		return sid;
+          	}
+          
+          	/* Confirm slave ID listed in command DB matches DT configuration. */
+          	if ((aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC
+          			&& sid != CMD_DB_HW_ARC)
+          	    || (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_VRM
+          			&& sid != CMD_DB_HW_VRM)
+          	    || (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_XOB
+          			&& sid != CMD_DB_HW_XOB)) {
+          		aggr_vreg_err(aggr_vreg, "RPMh slave ID mismatch; config=%d (%s) != cmd-db=%d\n",
+          			aggr_vreg->regulator_type,
+          			aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC
+          				? "ARC" : (aggr_vreg->regulator_type
+          						== RPMH_REGULATOR_TYPE_VRM
+          					  ? "VRM" : "XOB"),
+          			sid);
+          		return -EINVAL;
+          	}
+          
+          	if (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC) {
+          		rc = rpmh_regulator_load_arc_level_mapping(aggr_vreg);
+          		if (rc) {
+          			aggr_vreg_err(aggr_vreg, "could not load arc level mapping, rc=%d\n",
+          				rc);
+          			return rc;
+          		}
+          	} else if (aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_VRM) {
+          		rc = rpmh_regulator_parse_vrm_modes(aggr_vreg);
+          		if (rc) {
+          			aggr_vreg_err(aggr_vreg, "could not parse vrm mode mapping, rc=%d\n",
+          				rc);
+          			return rc;
+          		}
+          	}
+          
+          	aggr_vreg->always_wait_for_ack
+          		= of_property_read_bool(node, "qcom,always-wait-for-ack");
+          
+          	rc = rpmh_regulator_allocate_vreg(aggr_vreg);
+          	if (rc) {
+          		aggr_vreg_err(aggr_vreg, "failed to allocate regulator subnode array, rc=%d\n",
+          			rc);
+          		return rc;
+          	}
+          
+          	for (i = 0; i < aggr_vreg->vreg_count; i++) {
+          		rc = rpmh_regulator_init_vreg(&aggr_vreg->vreg[i]);
+          		if (rc == -ENODEV) {
+          			dev_warn(dev, "Skipping unavailable regulator %s for %s (ENODEV)\n",
+          			  aggr_vreg->vreg[i].rdesc.name,
+          			  aggr_vreg->resource_name);
+          		continue; /* C14: i increments at loop head; no index shift */
+          		} else if (rc) {
+          			pr_err("unable to initialize rpmh-regulator vreg %s for resource %s, rc=%d\n",
+          				aggr_vreg->vreg[i].rdesc.name,
+          				aggr_vreg->resource_name, rc);
+          			return rc;
+          		}
+          	}
+          
+          	if (of_property_read_bool(node, "qcom,send-defaults")) {
+          		mutex_lock(&aggr_vreg->lock);
+          		rc = rpmh_regulator_send_aggregate_requests(
+          					&aggr_vreg->vreg[0]);
+          		if (rc) {
+          			aggr_vreg_err(aggr_vreg, "error while sending default request, rc=%d\n",
+          				rc);
+          			mutex_unlock(&aggr_vreg->lock);
+          			return rc;
+          		}
+          		mutex_unlock(&aggr_vreg->lock);
+          	}
+          
+          	of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
+          	platform_set_drvdata(pdev, aggr_vreg);
+          
+          	aggr_vreg_debug(aggr_vreg, "successfully probed; addr=0x%05X, type=%s\n",
+          			aggr_vreg->addr,
+          			aggr_vreg->regulator_type == RPMH_REGULATOR_TYPE_ARC
+          				? "ARC"
+          				: (aggr_vreg->regulator_type
+          						== RPMH_REGULATOR_TYPE_VRM
+          					? "VRM" : "XOB"));
+          
+          	pr_info("[S6E-VREG-RET] %s ret=%d\n", node->name, rc);
+          	return rc;
+          }
+          
+          static struct platform_driver rpmh_regulator_driver = {
+          	.driver = {
+          		.name		= "qcom,rpmh-regulator",
+          		.of_match_table	= rpmh_regulator_match_table,
+          	},
+          	.probe = rpmh_regulator_probe,
+          };
+          
+          static int rpmh_regulator_init(void)
+          {
+          	return platform_driver_register(&rpmh_regulator_driver);
+          }
+          
+          static void rpmh_regulator_exit(void)
+          {
+          	platform_driver_unregister(&rpmh_regulator_driver);
+          }
+          
+          MODULE_DESCRIPTION("RPMh regulator driver");
+          MODULE_LICENSE("GPL v2");
+          
+          arch_initcall(rpmh_regulator_init);
+          module_exit(rpmh_regulator_exit);
+          RPMH_REG_EOF
+          cat > 'include/dt-bindings/regulator/qcom,rpmh-regulator-levels.h' << 'HDR_EOF'
+          /* SPDX-License-Identifier: GPL-2.0-only */
+          /*
+           * Copyright (c) 2018-2019, The Linux Foundation. All rights reserved.
+           */
+          
+          #ifndef __QCOM_RPMH_REGULATOR_LEVELS_H
+          #define __QCOM_RPMH_REGULATOR_LEVELS_H
+          
+          /* These levels may be used for ARC type RPMh regulators. */
+          #define RPMH_REGULATOR_LEVEL_RETENTION	16
+          #define RPMH_REGULATOR_LEVEL_MIN_SVS	48
+          #define RPMH_REGULATOR_LEVEL_LOW_SVS	64
+          #define RPMH_REGULATOR_LEVEL_LOW_SVS_L1	80
+          #define RPMH_REGULATOR_LEVEL_LOW_SVS_L2	96
+          #define RPMH_REGULATOR_LEVEL_SVS	128
+          #define RPMH_REGULATOR_LEVEL_SVS_L0	144
+          #define RPMH_REGULATOR_LEVEL_SVS_L1	192
+          #define RPMH_REGULATOR_LEVEL_SVS_L2	224
+          #define RPMH_REGULATOR_LEVEL_NOM	256
+          #define RPMH_REGULATOR_LEVEL_NOM_L1	320
+          #define RPMH_REGULATOR_LEVEL_NOM_L2	336
+          #define RPMH_REGULATOR_LEVEL_TURBO	384
+          #define RPMH_REGULATOR_LEVEL_TURBO_L1	416
+          #define RPMH_REGULATOR_LEVEL_MAX	65535
+          
+          /*
+           * These set constants may be used as the value for qcom,set of an RPMh
+           * resource device.
+           */
+          #define RPMH_REGULATOR_SET_ACTIVE	1
+          #define RPMH_REGULATOR_SET_SLEEP	2
+          #define RPMH_REGULATOR_SET_ALL		3
+          
+          /*
+           * These mode constants may be used for qcom,supported-modes and qcom,init-mode
+           * properties of an RPMh resource.  Each type of regulator supports a subset of
+           * the possible modes.
+           *
+           * %RPMH_REGULATOR_MODE_PASS:	Pass-through mode in which output is directly
+           *				tied to input.  This mode is only supported by
+           *				BOB type regulators.
+           * %RPMH_REGULATOR_MODE_RET:	Retention mode in which only an extremely small
+           *				load current is allowed.  This mode is supported
+           *				by LDO and SMPS type regulators.
+           * %RPMH_REGULATOR_MODE_LPM:	Low power mode in which a small load current is
+           *				allowed.  This mode corresponds to PFM for SMPS
+           *				and BOB type regulators.  This mode is supported
+           *				by LDO, HFSMPS, BOB, and PMIC4 FTSMPS type
+           *				regulators.
+           * %RPMH_REGULATOR_MODE_AUTO:	Auto mode in which the regulator hardware
+           *				automatically switches between LPM and HPM based
+           *				upon the real-time load current.  This mode is
+           *				supported by HFSMPS, BOB, and PMIC4 FTSMPS type
+           *				regulators.
+           * %RPMH_REGULATOR_MODE_HPM:	High power mode in which the full rated current
+           *				of the regulator is allowed.  This mode
+           *				corresponds to PWM for SMPS and BOB type
+           *				regulators.  This mode is supported by all types
+           *				of regulators.
+           */
+          #define RPMH_REGULATOR_MODE_PASS	0
+          #define RPMH_REGULATOR_MODE_RET		1
+          #define RPMH_REGULATOR_MODE_LPM		2
+          #define RPMH_REGULATOR_MODE_AUTO	3
+          #define RPMH_REGULATOR_MODE_HPM		4
+          
+          #endif
+          HDR_EOF
+          echo 'appended Kconfig/Makefile entries'
+          cat >> drivers/regulator/Kconfig << 'KC_EOF'
+          config REGULATOR_RPMH_VENDOR
+          	tristate "Qualcomm RPMh regulator driver (vendor style)"
+          	depends on QCOM_RPMH
+          	help
+          	  Vendor style RPMh regulator driver matching the Xiaomi cas DTB
+          	  qcom,rpmh-arc-regulator / qcom,rpmh-vrm-regulator nodes.
+          KC_EOF
+          cat >> drivers/regulator/Makefile << 'MK_EOF'
+          obj-$(CONFIG_REGULATOR_RPMH_VENDOR) += rpmh-regulator.o
+          MK_EOF
+          echo 'port files written; config enabled later in build step'
+          cat > drivers/soc/qcom/cmd-db.c << 'CMDDB_EOF'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /* Copyright (c) 2016-2019, The Linux Foundation. All rights reserved. */
+          /* Copyright (c) 2023 Qualcomm Innovation Center, Inc. All rights reserved. */
+          
+          #include <linux/debugfs.h>
+          #include <linux/fs.h>
+          #include <linux/kernel.h>
+          #include <linux/module.h>
+          #include <linux/of.h>
+          #include <linux/of_address.h>
+          #include <linux/of_platform.h>
+          #include <linux/of_reserved_mem.h>
+          #include <linux/platform_device.h>
+          #include <linux/seq_file.h>
+          #include <linux/types.h>
+          
+          #include <soc/qcom/cmd-db.h>
+          
+          #define NUM_PRIORITY		2
+          #define MAX_SLV_ID		8
+          #define SLAVE_ID_MASK		0x7
+          #define SLAVE_ID_SHIFT		16
+          #define CMD_DB_STANDALONE_MASK BIT(0)
+          
+          /**
+           * struct entry_header: header for each entry in cmddb
+           *
+           * @id: resource's identifier
+           * @priority: unused
+           * @addr: the address of the resource
+           * @len: length of the data
+           * @offset: offset from :@data_offset, start of the data
+           */
+          struct entry_header {
+          	u8 id[8];
+          	__le32 priority[NUM_PRIORITY];
+          	__le32 addr;
+          	__le16 len;
+          	__le16 offset;
+          };
+          
+          /**
+           * struct rsc_hdr: resource header information
+           *
+           * @slv_id: id for the resource
+           * @header_offset: entry's header at offset from the end of the cmd_db_header
+           * @data_offset: entry's data at offset from the end of the cmd_db_header
+           * @cnt: number of entries for HW type
+           * @version: MSB is major, LSB is minor
+           * @reserved: reserved for future use.
+           */
+          struct rsc_hdr {
+          	__le16 slv_id;
+          	__le16 header_offset;
+          	__le16 data_offset;
+          	__le16 cnt;
+          	__le16 version;
+          	__le16 reserved[3];
+          };
+          
+          /**
+           * struct cmd_db_header: The DB header information
+           *
+           * @version: The cmd db version
+           * @magic: constant expected in the database
+           * @header: array of resources
+           * @checksum: checksum for the header. Unused.
+           * @reserved: reserved memory
+           * @data: driver specific data
+           */
+          struct cmd_db_header {
+          	__le32 version;
+          	u8 magic[4];
+          	struct rsc_hdr header[MAX_SLV_ID];
+          	__le32 checksum;
+          	__le32 reserved;
+          	u8 data[];
+          };
+          
+          /**
+           * DOC: Description of the Command DB database.
+           *
+           * At the start of the command DB memory is the cmd_db_header structure.
+           * The cmd_db_header holds the version, checksum, magic key as well as an
+           * array for header for each slave (depicted by the rsc_header). Each h/w
+           * based accelerator is a 'slave' (shared resource) and has slave id indicating
+           * the type of accelerator. The rsc_header is the header for such individual
+           * slaves of a given type. The entries for each of these slaves begin at the
+           * rsc_hdr.header_offset. In addition each slave could have auxiliary data
+           * that may be needed by the driver. The data for the slave starts at the
+           * entry_header.offset to the location pointed to by the rsc_hdr.data_offset.
+           *
+           * Drivers have a stringified key to a slave/resource. They can query the slave
+           * information and get the slave id and the auxiliary data and the length of the
+           * data. Using this information, they can format the request to be sent to the
+           * h/w accelerator and request a resource state.
+           */
+          
+          static const u8 CMD_DB_MAGIC[] = { 0xdb, 0x30, 0x03, 0x0c };
+          static struct dentry *debugfs;
+          
+          static bool cmd_db_magic_matches(const struct cmd_db_header *header)
+          {
+          	const u8 *magic = header->magic;
+          
+          	return memcmp(magic, CMD_DB_MAGIC, ARRAY_SIZE(CMD_DB_MAGIC)) == 0;
+          }
+          
+          static struct cmd_db_header *cmd_db_header;
+          
+          static inline const void *rsc_to_entry_header(const struct rsc_hdr *hdr)
+          {
+          	u16 offset = le16_to_cpu(hdr->header_offset);
+          
+          	return cmd_db_header->data + offset;
+          }
+          
+          static inline void *
+          rsc_offset(const struct rsc_hdr *hdr, const struct entry_header *ent)
+          {
+          	u16 offset = le16_to_cpu(hdr->data_offset);
+          	u16 loffset = le16_to_cpu(ent->offset);
+          
+          	return cmd_db_header->data + offset + loffset;
+          }
+          
+          /**
+           * cmd_db_ready - Indicates if command DB is available
+           *
+           * Return: 0 on success, errno otherwise
+           */
+          int cmd_db_ready(void)
+          {
+          	if (cmd_db_header == NULL)
+          		return -EPROBE_DEFER;
+          	else if (!cmd_db_magic_matches(cmd_db_header))
+          		return -EINVAL;
+          
+          	return 0;
+          }
+          EXPORT_SYMBOL(cmd_db_ready);
+          
+          static int cmd_db_get_header(const char *id, const struct entry_header **eh,
+          			     const struct rsc_hdr **rh)
+          {
+          	const struct rsc_hdr *rsc_hdr;
+          	const struct entry_header *ent;
+          	int ret, i, j;
+          
+          	ret = cmd_db_ready();
+          	if (ret)
+          		return ret;
+          
+          	pr_err("CMDDB_Q: query='%s' hex=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+          		id, id[0],id[1],id[2],id[3],id[4],id[5],id[6],id[7]);
+          
+          	for (i = 0; i < MAX_SLV_ID; i++) {
+          		rsc_hdr = &cmd_db_header->header[i];
+          		if (!rsc_hdr->slv_id)
+          			break;
+          		ent = rsc_to_entry_header(rsc_hdr);
+          		for (j = 0; j < le16_to_cpu(rsc_hdr->cnt); j++, ent++) {
+          			const char *a = id;
+          			const char *b = (const char *)ent->id;
+          			int na, nb, la;
+          			/* tolerate NUL-padded, SPACE-padded and vrm./arc./xob. prefixes */
+          			if (!strncmp(a, "vrm.", 4) || !strncmp(a, "arc.", 4) ||
+          			    !strncmp(a, "xob.", 4)) a += 4;
+          			if (!strncmp(b, "vrm.", 4) || !strncmp(b, "arc.", 4) ||
+          			    !strncmp(b, "xob.", 4)) b += 4;
+          			na = 0; while (na < 8 && a[na] && a[na] != ' ') na++;
+          			nb = 0; while (nb < 8 && b[nb] && b[nb] != ' ') nb++;
+          			la = (na == nb) ? na : -1;
+          			if (la > 0 && !strncmp(a, b, la)) {
+          				if (eh) *eh = ent;
+          				if (rh) *rh = rsc_hdr;
+          				return 0;
+          			}
+          		}
+          	}
+          	return -ENODEV;
+          }
+          
+          /**
+           * cmd_db_read_addr() - Query command db for resource id address.
+           *
+           * @id: resource id to query for address
+           *
+           * Return: resource address on success, 0 on error
+           *
+           * This is used to retrieve resource address based on resource
+           * id.
+           */
+          u32 cmd_db_read_addr(const char *id)
+          {
+          	int ret;
+          	const struct entry_header *ent;
+          
+          	ret = cmd_db_get_header(id, &ent, NULL);
+          
+          	return ret < 0 ? 0 : le32_to_cpu(ent->addr);
+          }
+          EXPORT_SYMBOL(cmd_db_read_addr);
+          
+          /**
+           * cmd_db_read_aux_data() - Query command db for aux data.
+           *
+           *  @id: Resource to retrieve AUX Data on
+           *  @len: size of data buffer returned
+           *
+           *  Return: pointer to data on success, error pointer otherwise
+           */
+          const void *cmd_db_read_aux_data(const char *id, size_t *len)
+          {
+          	int ret;
+          	const struct entry_header *ent;
+          	const struct rsc_hdr *rsc_hdr;
+          
+          	ret = cmd_db_get_header(id, &ent, &rsc_hdr);
+          	if (ret)
+          		return ERR_PTR(ret);
+          
+          	if (len)
+          		*len = le16_to_cpu(ent->len);
+          
+          	return rsc_offset(rsc_hdr, ent);
+          }
+          EXPORT_SYMBOL(cmd_db_read_aux_data);
+          
+          /**
+           * cmd_db_read_slave_id - Get the slave ID for a given resource address
+           *
+           * @id: Resource id to query the DB for version
+           *
+           * Return: cmd_db_hw_type enum on success, CMD_DB_HW_INVALID on error
+           */
+          enum cmd_db_hw_type cmd_db_read_slave_id(const char *id)
+          {
+          	int ret;
+          	const struct entry_header *ent;
+          	u32 addr;
+          
+          	ret = cmd_db_get_header(id, &ent, NULL);
+          	if (ret < 0)
+          		return CMD_DB_HW_INVALID;
+          
+          	addr = le32_to_cpu(ent->addr);
+          	return (addr >> SLAVE_ID_SHIFT) & SLAVE_ID_MASK;
+          }
+          EXPORT_SYMBOL(cmd_db_read_slave_id);
+          
+          bool cmd_db_is_standalone(void)
+          {
+          	int ret = cmd_db_ready();
+          	u32 standalone = le32_to_cpu(cmd_db_header->reserved) &
+          			 CMD_DB_STANDALONE_MASK;
+          
+          	return !ret && standalone;
+          }
+          EXPORT_SYMBOL(cmd_db_is_standalone);
+          
+          static void *cmd_db_start(struct seq_file *m, loff_t *pos)
+          {
+          	int slv_idx, ent_idx, cnt;
+          	struct entry_header *ent;
+          	int total = 0;
+          
+          	for (slv_idx = 0; slv_idx < MAX_SLV_ID; slv_idx++) {
+          		cnt = le16_to_cpu(cmd_db_header->header[slv_idx].cnt);
+          		if (!cnt)
+          			continue;
+          		ent_idx = *pos - total;
+          		if (ent_idx < cnt)
+          			break;
+          		total += cnt;
+          	}
+          
+          	if (slv_idx == MAX_SLV_ID)
+          		return NULL;
+          
+          	ent = (void *)cmd_db_header->data +
+          	      le16_to_cpu(cmd_db_header->header[slv_idx].header_offset);
+          
+          	return &ent[ent_idx];
+          }
+          
+          static void cmd_db_stop(struct seq_file *m, void *v)
+          {
+          }
+          
+          static void *cmd_db_next(struct seq_file *m, void *v, loff_t *pos)
+          {
+          	(*pos)++;
+          	return cmd_db_start(m, pos);
+          }
+          
+          static int cmd_db_seq_show(struct seq_file *m, void *v)
+          {
+          	struct entry_header *eh = v;
+          	char buf[9] = {0};
+          	int eh_addr, eh_len, eh_offset;
+          
+          	if (!eh)
+          		return 0;
+          
+          	memcpy(buf, &eh->id, sizeof(eh->id));
+          	eh_addr = le32_to_cpu(eh->addr);
+          	eh_len = le16_to_cpu(eh->len);
+          	eh_offset = le16_to_cpu(eh->offset);
+          	seq_printf(m, "Address: 0x%05x, id: %s", eh_addr, buf);
+          
+          	if (eh_len) {
+          		int slv_id = (eh_addr >> SLAVE_ID_SHIFT) & SLAVE_ID_MASK;
+          		u8 aux[32] = {0};
+          		int len, offset;
+          		int k;
+          
+          		len = min_t(u32, eh_len, sizeof(aux));
+          		for (k = 0; k < MAX_SLV_ID; k++) {
+          			struct rsc_hdr *hdr  = &cmd_db_header->header[k];
+          
+          			if (le16_to_cpu(hdr->slv_id) == slv_id)
+          				break;
+          		}
+          
+          		if (k == MAX_SLV_ID)
+          			return -EINVAL;
+          
+          		offset = le16_to_cpu(cmd_db_header->header[k].data_offset);
+          		memcpy(aux, cmd_db_header->data + offset + eh_offset, len);
+          
+          		seq_puts(m, ", aux data: ");
+          
+          		for (k = 0; k < len; k++)
+          			seq_printf(m, "%02x ", aux[k]);
+          
+          	}
+          	seq_puts(m, "\n");
+          
+          	return 0;
+          }
+          
+          static const struct seq_operations cmd_db_seq_ops = {
+          	.start = cmd_db_start,
+          	.stop = cmd_db_stop,
+          	.next = cmd_db_next,
+          	.show = cmd_db_seq_show,
+          };
+          
+          static int cmd_db_file_open(struct inode *inode, struct file *file)
+          {
+          	return seq_open(file, &cmd_db_seq_ops);
+          }
+          
+          static const struct file_operations cmd_db_fops = {
+          	.owner = THIS_MODULE,
+          	.open = cmd_db_file_open,
+          	.read = seq_read,
+          	.release = seq_release,
+          	.llseek = no_llseek,
+          };
+          
+          static int cmd_db_dev_probe(struct platform_device *pdev)
+          {
+          	struct reserved_mem *rmem;
+          	int ret = 0;
+          
+          	rmem = of_reserved_mem_lookup(pdev->dev.of_node);
+          	if (!rmem) {
+          		dev_err(&pdev->dev, "failed to acquire memory region\n");
+          		return -EINVAL;
+          	}
+          
+          	cmd_db_header = memremap(rmem->base, rmem->size, MEMREMAP_WB);
+          	if (!cmd_db_header) {
+          		ret = -ENOMEM;
+          		cmd_db_header = NULL;
+          		return ret;
+          	}
+          
+          	pr_err("CMDDB_DIAG: rmem base=0x%llx size=0x%llx\n",
+          		(unsigned long long)rmem->base, (unsigned long long)rmem->size);
+          
+          	pr_err("CMDDB_DIAG: hdr=%p magic=%02x%02x%02x%02x ver=0x%x reserved=0x%x\n",
+          		cmd_db_header,
+          		cmd_db_header->magic[0], cmd_db_header->magic[1],
+          		cmd_db_header->magic[2], cmd_db_header->magic[3],
+          		le32_to_cpu(cmd_db_header->version),
+          		le32_to_cpu(cmd_db_header->reserved));
+          
+          	{
+          		int i;
+          		for (i = 0; i < MAX_SLV_ID; i++) {
+          			u16 slv = le16_to_cpu(cmd_db_header->header[i].slv_id);
+          			u16 cnt = le16_to_cpu(cmd_db_header->header[i].cnt);
+          			u16 hoff = le16_to_cpu(cmd_db_header->header[i].header_offset);
+          			u16 doff = le16_to_cpu(cmd_db_header->header[i].data_offset);
+          			pr_err("CMDDB_DIAG: rsc[%d] slv=0x%x cnt=%d hoff=0x%x doff=0x%x\n",
+          				i, slv, cnt, hoff, doff);
+          			if (!slv)
+          				break;
+          		}
+          	}
+          
+          	/* C13: dump first 20 REAL resource ids stored in the table */
+          	{
+          		int r, e;
+          		for (r = 0; r < MAX_SLV_ID; r++) {
+          			const struct rsc_hdr *rh = &cmd_db_header->header[r];
+          			const struct entry_header *ee;
+          			if (!rh->slv_id) break;
+          			ee = rsc_to_entry_header(rh);
+          			for (e = 0; e < le16_to_cpu(rh->cnt) && e < 20; e++, ee++)
+          				pr_err("CMDDB_ID[%d:%d] '%c%c%c%c%c%c%c%c' hex=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+          					r, e,
+          					ee->id[0],ee->id[1],ee->id[2],ee->id[3],
+          					ee->id[4],ee->id[5],ee->id[6],ee->id[7],
+          					ee->id[0],ee->id[1],ee->id[2],ee->id[3],
+          					ee->id[4],ee->id[5],ee->id[6],ee->id[7]);
+          		}
+          	}
+          
+          	if (!cmd_db_magic_matches(cmd_db_header)) {
+          		dev_err(&pdev->dev, "Invalid Command DB Magic\n");
+          		return -EINVAL;
+          	}
+          
+          	if (cmd_db_is_standalone())
+          		pr_info("Command DB is initialized in standalone mode.\n");
+          
+          	debugfs = debugfs_create_file("cmd_db", 0444, NULL, NULL, &cmd_db_fops);
+          	if (!debugfs)
+          		pr_err("Couldn't create debugfs\n");
+          
+          	return 0;
+          }
+          
+          static const struct of_device_id cmd_db_match_table[] = {
+          	{ .compatible = "qcom,cmd-db" },
+          	{ },
+          };
+          MODULE_DEVICE_TABLE(of, cmd_db_match_table);
+          
+          static struct platform_driver cmd_db_dev_driver = {
+          	.probe  = cmd_db_dev_probe,
+          	.driver = {
+          		   .name = "cmd-db",
+          		   .of_match_table = cmd_db_match_table,
+          	},
+          };
+          
+          static int __init cmd_db_device_init(void)
+          {
+          	return platform_driver_register(&cmd_db_dev_driver);
+          }
+          core_initcall(cmd_db_device_init);
+          
+          MODULE_DESCRIPTION("Qualcomm Technologies, Inc. Command DB for QCOM SoCs");
+          MODULE_LICENSE("GPL v2");
+          CMDDB_EOF
+
+      - name: "S6-D: driver core trace instrumentation (print-only)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          # restore pristine platform.c (removes P27-F1 probe residue AT SOURCE)
+          if git checkout -- drivers/of/platform.c 2>/dev/null; then
+            echo "platform.c restored to pristine (P27-F1 probe residue gone)"
+          else
+            curl -sL --max-time 60 -o drivers/of/platform.c https://raw.githubusercontent.com/rofikkerneldev/qgki_kona_5.4/5.4/drivers/of/platform.c
+            echo "platform.c re-fetched from upstream (pristine)"
+          fi
+          if grep -q 'P27-F1' drivers/of/platform.c; then
+            echo "ERROR: probe residue still present"; exit 1
+          fi
+          git checkout -- drivers/base/dd.c 2>/dev/null || true
+          python3 << 'S6DEOF'
+          from pathlib import Path
+
+          # ---------- dd.c: 3 points ----------
+          p = Path("drivers/base/dd.c")
+          d = p.read_text()
+
+          a1 = "\tret = device_links_check_suppliers(dev);\n\tif (ret == -EPROBE_DEFER)\n"
+          r1 = ("\tret = device_links_check_suppliers(dev);\n"
+                "\tif (ret == -EPROBE_DEFER) {\n"
+                "\t\tpr_info(\"[S6D-SUPPLIER-DEFER] dev=%s driver=%s ret=%d\\n\",\n"
+                "\t\t\t dev_name(dev), drv->name, ret);\n"
+                "\t}\n"
+                "\tif (ret == -EPROBE_DEFER)\n")
+          assert d.count(a1) == 1, "dd anchor1 count=%d" % d.count(a1)
+          d = d.replace(a1, r1, 1)
+
+          a3 = "\tif (dev->bus->probe) {\n"
+          r3 = ("\tpr_info(\"[S6D-PROBE-START] dev=%s driver=%s\\n\",\n"
+                "\t\t dev_name(dev), drv->name);\n"
+                "\tif (dev->bus->probe) {\n")
+          assert d.count(a3) == 1, "dd anchor3 count=%d" % d.count(a3)
+          d = d.replace(a3, r3, 1)
+
+          a2a = "\tdev_pm_set_driver_flags(dev, 0);\n\n\tswitch (ret) {\n"
+          a2b = "\tdev_pm_set_driver_flags(dev, 0);\n\tswitch (ret) {\n"
+          r2 = ("\tif (ret) {\n"
+                "\t\tpr_info(\"[S6D-PROBE-RESULT] dev=%s driver=%s ret=%d\\n\",\n"
+                "\t\t\t dev_name(dev), drv->name, ret);\n"
+                "\t}\n"
+                "\n\tswitch (ret) {\n")
+          if d.count(a2a) == 1:
+              d = d.replace(a2a, "\tdev_pm_set_driver_flags(dev, 0);\n" + r2, 1)
+          elif d.count(a2b) == 1:
+              d = d.replace(a2b, "\tdev_pm_set_driver_flags(dev, 0);\n" + r2, 1)
+          else:
+              raise SystemExit("dd anchor2 not found")
+
+          for m in ("S6D-SUPPLIER-DEFER", "S6D-PROBE-START", "S6D-PROBE-RESULT"):
+              assert d.count(m) == 1, m
+          p.write_text(d)
+          print("dd.c: 3 trace points applied")
+
+          # ---------- platform.c: 1 point + include ----------
+          p = Path("drivers/of/platform.c")
+          s = p.read_text()
+
+          inc_a = "#include <linux/errno.h>\n"
+          inc_b = "#include <linux/errno.h>\n#include <linux/string.h>\n"
+          assert s.count(inc_a) == 1
+          s = s.replace(inc_a, inc_b, 1)
+
+          av_a = "\tif (!of_device_is_available(np) ||\n\t    of_node_test_and_set_flag(np, OF_POPULATED))\n"
+          trace = (
+              "\t{\n"
+              "\t\tconst char *compat = NULL;\n"
+              "\t\tbool target_node;\n"
+              "\t\tint avail = of_device_is_available(np);\n"
+              "\t\tint populated_before = of_node_check_flag(np, OF_POPULATED);\n"
+              "\t\tof_property_read_string(np, \"compatible\", &compat);\n"
+              "\t\ttarget_node = (np->name && (strstr(np->name, \"gcc\") || strstr(np->name, \"ufs\"))) ||\n"
+              "\t\t\t      (compat && (strstr(compat, \"gcc\") || strstr(compat, \"ufs\")));\n"
+              "\t\tif (target_node) {\n"
+              "\t\t\tpr_info(\"[S6D-OF-TRACE] node=%s compatible=%s available=%d populated_before=%d\\n\",\n"
+              "\t\t\t\t np->full_name, compat ? compat : \"<none>\",\n"
+              "\t\t\t\t avail, populated_before);\n"
+              "\t\t}\n"
+              "\t}\n"
+          )
+          assert s.count(av_a) == 1, "platform anchor count=%d" % s.count(av_a)
+          s = s.replace(av_a, trace + av_a, 1)
+
+          assert s.count("S6D-OF-TRACE") == 1
+          assert s.count("#include <linux/string.h>") == 1
+          assert "P27-F1" not in s and "p27c_count" not in s
+          p.write_text(s)
+          print("platform.c: OF trace applied + string.h included")
+          S6DEOF
+          echo "=== verify sources ==="
+          grep -c 'S6D-' drivers/base/dd.c drivers/of/platform.c
+
+      - name: "S6-E: core.c supplier trace + ufs-qcom.c ICC short-circuit"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'S6EEOF'
+          from pathlib import Path
+          T = chr(9)
+
+          # ---- core.c: qmp-aop supplier trace (in device_links_check_suppliers) ----
+          p = Path("drivers/base/core.c")
+          s = p.read_text()
+          a = (T + "if (!list_empty(&dev->links.needs_suppliers) &&" + chr(10) +
+               T + "    dev->links.need_for_probe) {" + chr(10) +
+               T + T + "mutex_unlock(&wfs_lock);" + chr(10) +
+               T + T + "return -EPROBE_DEFER;" + chr(10) +
+               T + "}")
+          b = (T + "if (!list_empty(&dev->links.needs_suppliers) &&" + chr(10) +
+               T + "    dev->links.need_for_probe) {" + chr(10) +
+               T + T + "mutex_unlock(&wfs_lock);" + chr(10) +
+               T + T + 'if (dev_name(dev) && strstr(dev_name(dev), "qmp-aop")) {' + chr(10) +
+               T + T + T + "struct device_link *l;" + chr(10) +
+               T + T + T + "list_for_each_entry(l, &dev->links.needs_suppliers, c_node)" + chr(10) +
+               T + T + T + T + 'pr_info("[S6E-QMPAOP-WFS] %s blocked by supplier link (needs_suppliers)' + chr(92) + 'n",' + chr(10) +
+               T + T + T + T + "dev_name(dev));" + chr(10) +
+               T + T + "}" + chr(10) +
+               T + T + "return -EPROBE_DEFER;" + chr(10) +
+               T + "}")
+          assert s.count(a) == 1, "core.c anchor=%d" % s.count(a)
+          s = s.replace(a, b, 1)
+          assert s.count("[S6E-QMPAOP-WFS]") == 1
+          if "#include <linux/string.h>" not in s:
+              a_inc = "#include <linux/device.h>" + chr(10)
+              assert s.count(a_inc) >= 1
+              s = s.replace(a_inc, a_inc + "#include <linux/string.h>" + chr(10), 1)
+          p.write_text(s)
+          print("core.c: [S6E-QMPAOP-WFS] supplier trace applied")
+
+          # ---- ufs-qcom.c: ICC short-circuit (fixed default bandwidth) ----
+          p = Path("drivers/scsi/ufs/ufs-qcom.c")
+          u = p.read_text()
+          a = ("static int __ufs_qcom_set_bus_vote(struct ufs_qcom_host *host, int vote)" + chr(10) +
+               "{" + chr(10) +
+               T + "int err = 0;" + chr(10) +
+               T + "struct qcom_bus_scale_data *d = host->qbsd;" + chr(10) +
+               T + "struct qcom_bus_vectors path0, path1;" + chr(10) +
+               T + "struct device *dev = host->hba->dev;" + chr(10) +
+               chr(10) +
+               T + "err = ufs_qcom_get_ib_ab(host, vote, &path0, &path1);")
+          b = ("static int __ufs_qcom_set_bus_vote(struct ufs_qcom_host *host, int vote)" + chr(10) +
+               "{" + chr(10) +
+               T + "int err = 0;" + chr(10) +
+               T + "struct qcom_bus_scale_data *d = host->qbsd;" + chr(10) +
+               T + "struct qcom_bus_vectors path0, path1;" + chr(10) +
+               T + "struct device *dev = host->hba->dev;" + chr(10) +
+               chr(10) +
+               T + "/* C19: ICC bus-vote short-circuit - fixed default bandwidth. */" + chr(10) +
+               T + 'pr_info("[S6E-UFS-BW] skip bus vote %d (fixed default bw)' + chr(92) + 'n", vote);' + chr(10) +
+               T + "host->bus_vote.curr_vote = vote;" + chr(10) +
+               T + "return 0;" + chr(10) +
+               chr(10) +
+               T + "err = ufs_qcom_get_ib_ab(host, vote, &path0, &path1);")
+          assert u.count(a) == 1, "ufs-qcom anchor=%d" % u.count(a)
+          u = u.replace(a, b, 1)
+          assert u.count("[S6E-UFS-BW]") == 1
+          p.write_text(u)
+          print("ufs-qcom.c: [S6E-UFS-BW] ICC short-circuit applied")
+          S6EEOF
+          # ---- P1-4: gcc clock probe trace (common.c qcom_cc_probe) ----
+          python3 << 'S6EEOF2'
+          from pathlib import Path
+          T = chr(9)
+
+          p = Path("drivers/clk/qcom/common.c")
+          c = p.read_text()
+          a = ("int qcom_cc_probe(struct platform_device *pdev, const struct qcom_cc_desc *desc)" + chr(10) +
+               "{" + chr(10) +
+               T + "struct regmap *regmap;" + chr(10) + chr(10) +
+               T + "regmap = qcom_cc_map(pdev, desc);")
+          b = ("int qcom_cc_probe(struct platform_device *pdev, const struct qcom_cc_desc *desc)" + chr(10) +
+               "{" + chr(10) +
+               T + "struct regmap *regmap;" + chr(10) + chr(10) +
+               T + 'pr_info("[S6E-CLK] qcom_cc_probe start: %s' + chr(92) + 'n", dev_name(&pdev->dev));' + chr(10) +
+               T + "regmap = qcom_cc_map(pdev, desc);")
+          assert c.count(a) == 1, "common.c anchor=%d" % c.count(a)
+          c = c.replace(a, b, 1)
+          assert c.count("[S6E-CLK]") == 1
+          p.write_text(c)
+          print("common.c: [S6E-CLK] clock-controller probe trace applied")
+
+          # ---- P1-5: deferred-retry stage heartbeat (dd.c) ----
+          p = Path("drivers/base/dd.c")
+          d = p.read_text()
+          a = ("static void deferred_probe_work_func(struct work_struct *work)" + chr(10) +
+               "{" + chr(10) +
+               T + "struct device *dev;" + chr(10) +
+               T + "struct device_private *private;")
+          b = ("static void deferred_probe_work_func(struct work_struct *work)" + chr(10) +
+               "{" + chr(10) +
+               T + "struct device *dev;" + chr(10) +
+               T + "struct device_private *private;" + chr(10) + chr(10) +
+               T + 'pr_info("[S6E-STAGE] deferred probe round: kernel alive' + chr(92) + 'n");')
+          assert d.count(a) == 1, "dd.c heartbeat anchor=%d" % d.count(a)
+          d = d.replace(a, b, 1)
+          assert d.count("[S6E-STAGE]") == 1
+          p.write_text(d)
+          print("dd.c: [S6E-STAGE] deferred-round heartbeat applied")
+          S6EEOF2
+          grep -c 'S6E-' drivers/base/core.c drivers/scsi/ufs/ufs-qcom.c drivers/clk/qcom/common.c drivers/base/dd.c
+
+      - name: "C24-2: SMMU TBU skip (no more whole-apps-smmu defer)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C24EOF'
+          from pathlib import Path
+          T = chr(9)
+          p = Path("drivers/iommu/arm-smmu-qcom.c")
+          s = p.read_text()
+          # qsmmuv500_tbu_register: a TBU with no driver returned -EINVAL,
+          # short-circuiting device_for_each_child and deferring the WHOLE
+          # apps-smmu (ret=-517). Skip such TBUs instead.
+          a = (T + "if (!dev->driver) {" + chr(10) +
+               T + T + 'dev_err(dev, "TBU failed probe, QSMMUV500 cannot continue!' + chr(92) + 'n");' + chr(10) +
+               T + T + "return -EINVAL;" + chr(10) +
+               T + "}")
+          b = (T + "if (!dev->driver) {" + chr(10) +
+               T + T + '/* C24-2: skip un-probed TBU; do NOT abort the whole SMMU */' + chr(10) +
+               T + T + 'pr_info("[C24-SMMU] TBU %s has no driver, skip (do not defer apps-smmu)' + chr(92) + 'n", dev_name(dev));' + chr(10) +
+               T + T + "return 0;" + chr(10) +
+               T + "}")
+          assert s.count(a) == 1, "smmu anchor=%d" % s.count(a)
+          s = s.replace(a, b, 1)
+          assert s.count("[C24-SMMU]") == 1
+          p.write_text(s)
+          print("arm-smmu-qcom.c: TBU skip applied")
+          C24EOF
+          grep -n 'C24-SMMU' drivers/iommu/arm-smmu-qcom.c
+          echo "C24-2: SMMU TBU skip applied"
+      - name: "C26-2: stmfts bind st,fts (vendor fts@49 compatible)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C26EOF'
+          from pathlib import Path
+          T = chr(9)
+          T = chr(9)
+          p = Path("drivers/input/touchscreen/stmfts.c")
+          s = p.read_text()
+          a = '{ .compatible = "st,stmfts", },'
+          b = ('{ .compatible = "st,stmfts", },' + chr(10) +
+               T + '{ .compatible = "st,fts", },' + chr(10) +
+               T + '{ .compatible = "st,stmfts5", },')
+          assert s.count(a) == 1, "stmfts of_match anchor=%d" % s.count(a)
+          s = s.replace(a, b, 1)
+          assert s.count('"st,fts"') == 1
+          p.write_text(s)
+          print("stmfts.c: st,fts + st,stmfts5 of_match added")
+          C26EOF
+          grep -n 'st,fts\|st,stmfts' drivers/input/touchscreen/stmfts.c
+          echo "C26-2: stmfts bind applied"
+      - name: "C32-1: ION fix - msm_ion.c __ffs() + generate ion-heap overlay"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C32EOF'
+          from pathlib import Path
+          T = chr(9)
+          p = Path("drivers/staging/android/ion/heaps/msm_ion.c")
+          s = p.read_text()
+          # C36: GPT full get_ion_heap replacement (exact old body from real source)
+          T = chr(9)
+          OLDFUNC = ("struct ion_heap *get_ion_heap(int heap_id)" + chr(10) +
+               "{" + chr(10) +
+               T + "int i;" + chr(10) +
+               T + "struct ion_heap *heap;" + chr(10) +
+               chr(10) +
+               T + "heap_id = __ffs(heap_id);" + chr(10) +
+               chr(10) +
+               T + "for (i = 0; i < num_heaps; i++) {" + chr(10) +
+               T + T + "heap = heaps[i];" + chr(10) +
+               T + T + "if (heap && heap->id == heap_id)" + chr(10) +
+               T + T + T + "return heap;" + chr(10) +
+               T + "}" + chr(10) +
+               chr(10) +
+               T + 'pr_err("%s: heap_id %d not found' + chr(92) + 'n", __func__, heap_id);' + chr(10) +
+               T + "return NULL;" + chr(10) +
+               "}")
+          NEWFUNC = ("struct ion_heap *get_ion_heap(int heap_id)" + chr(10) +
+               "{" + chr(10) +
+               T + "int i;" + chr(10) +
+               T + "struct ion_heap *heap;" + chr(10) +
+               chr(10) +
+               T + "if (heap_id <= 0 || hweight32((u32)heap_id) != 1)" + chr(10) +
+               T + T + "return NULL;" + chr(10) +
+               T + "heap_id = __ffs(heap_id);" + chr(10) +
+               chr(10) +
+               T + "for (i = 0; i < num_heaps; i++) {" + chr(10) +
+               T + T + "heap = heaps[i];" + chr(10) +
+               T + T + "if (heap && heap->id == heap_id)" + chr(10) +
+               T + T + T + "return heap;" + chr(10) +
+               T + "}" + chr(10) +
+               T + 'pr_err("%s: heap_id %d not found", __func__, heap_id);' + chr(10) +
+               T + "return NULL;" + chr(10) +
+               "}")
+          if OLDFUNC in s:
+              s = s.replace(OLDFUNC, NEWFUNC, 1)
+              p.write_text(s)
+              print("msm_ion.c: GPT full get_ion_heap applied")
+          elif "hweight32((u32)heap_id)" in s:
+              print("msm_ion.c: already GPT version (skip)")
+          elif "heap_id = __ffs(heap_id);" in s:
+              raise SystemExit("OLD __ffs present but full-func anchor mismatch!")
+          else:
+              print("msm_ion.c: neither old nor new found (assume pre-v7 state)")
+
+                    # generate ion-heap DT migration overlay fragment (chr(34)=quote, no nesting)
+          Q = chr(34)
+          OLVLINES = [
+            "// SPDX-License-Identifier: GPL-2.0",
+            "/dts-v1/;",
+            "/plugin/;",
+            "/ {",
+            "    fragment@0 {",
+            "        target-path = " + Q + "/soc/qcom,ion" + Q + ";",
+            "        __overlay__ {",
+            "            qcom,ion-heap@2   { reg = <0x02>; memory-region = <0x162>; qcom,ion-heap-type = " + Q + "DMA" + Q + "; };",
+            "            qcom,ion-heap@64  { reg = <0x40>; memory-region = <0x161>; qcom,ion-heap-type = " + Q + "DMA" + Q + "; };",
+            "            qcom,ion-heap@128 { reg = <0x80>; memory-region = <0x5f>;  qcom,ion-heap-type = " + Q + "DMA" + Q + "; };",
+            "            qcom,ion-heap@33554432 { reg = <0x2000000>; qcom,ion-heap-type = " + Q + "MSM_SYSTEM" + Q + "; };",
+            "            qcom,ion-heap@20  { status = " + Q + "disabled" + Q + "; };",
+            "            qcom,ion-heap@22  { status = " + Q + "disabled" + Q + "; };",
+            "            qcom,ion-heap@9   { status = " + Q + "disabled" + Q + "; };",
+            "            qcom,ion-heap@13  { status = " + Q + "disabled" + Q + "; };",
+            "            qcom,ion-heap@10  { status = " + Q + "disabled" + Q + "; };",
+            "            qcom,ion-heap@14  { status = " + Q + "disabled" + Q + "; };",
+            "        };",
+            "    };",
+            "};"]
+          OVL = chr(10).join(OLVLINES)
+          Path("/tmp/c32").mkdir(exist_ok=True)
+          open("/tmp/c32/ion_heap_overlay.dts", "w").write(OVL)
+          print("ion-heap overlay: %d bytes" % len(OVL))
+          C32EOF
+          python3 << 'C32EOF2'
+          from pathlib import Path
+          s = Path("/tmp/c32/ion_heap_overlay.dts").read_text()
+          assert "qcom,ion-heap@128" in s and "qcom,ion-heap@33554432" in s
+          assert s.count("disabled") == 6
+          print("ion-heap overlay: QSEE 3 + SYSTEM + 6 disabled verified")
+          C32EOF2
+          echo "C32-1: ION __ffs fix + ion-heap overlay generated"
+          python3 << 'C37EOF'
+          from pathlib import Path
+          # C38-1: ion.c RESTORE __ffs fold (C37-A was a unit bug).
+          # assign() folds BIT(n)->index and writes back heap->id, so the
+          # BIT(n) calling convention is CORRECT. Verify fold is present.
+          p2 = Path("drivers/staging/android/ion/ion.c")
+          s2 = p2.read_text()
+          fold = "if (heap->id) {" + chr(10) + chr(9)*3 + "id_bit = __ffs(heap->id);"
+          if s2.count(fold) == 1:
+              print("ion.c: __ffs fold present (correct, untouched)")
+          else:
+              raise SystemExit("ion.c __ffs fold MISSING!")
+          # C37-B: disable bq_fg battery driver (power_supply NULL crash killer)
+          # bq_fg is ported from 4.19 vendor; its get_property callback crashes
+          # the 5.4 power_supply sysfs layer. Remove from build entirely.
+          import shutil, os
+          bqdir = Path("drivers/port_cas")
+          for f in ["aw8697_haptic/aw8697.c"]:
+              pass  # keep aw8697 stub
+          # bq27z561 lives in cas_qcom/bq27z561_fg.c - stub it out
+          bq = Path("drivers/port_cas/cas_qcom/bq27z561_fg.c")
+          if bq.exists():
+              bq.write_text("/* C37-B: bq_fg disabled (power_supply NULL crash) */\n")
+              print("bq27z561_fg.c: STUBBED (battery driver off)")
+          # also stub the Makefile reference
+          mk = Path("drivers/port_cas/cas_qcom/Makefile")
+          if mk.exists():
+              mkt = mk.read_text()
+              if "bq27z561_fg.o" in mkt:
+                  mkt = mkt.replace("obj-y += bq27z561_fg.o", "obj-y +=\n# bq27z561_fg.o disabled C37-B")
+                  mk.write_text(mkt)
+                  print("cas_qcom Makefile: bq27z561 removed")
+          # C38-3: msm_ion_probe NULL guard before add_heap
+          p3 = Path("drivers/staging/android/ion/heaps/msm_ion.c")
+          s3 = p3.read_text()
+          old_line = chr(9) + chr(9) + "ion_device_add_heap(heaps[i]);"
+          new_lines = (chr(9) + chr(9) + "if (!heaps[i])" + chr(10) +
+                       chr(9) + chr(9) + chr(9) + "continue;" + chr(10) +
+                       chr(9) + chr(9) + "ion_device_add_heap(heaps[i]);")
+          if s3.count(old_line) == 1:
+              s3 = s3.replace(old_line, new_lines, 1)
+              p3.write_text(s3)
+              print("msm_ion.c: NULL guard added")
+          elif "if (!heaps[i])" in s3:
+              print("msm_ion.c: NULL guard already present")
+          else:
+              raise SystemExit("msm_ion probe anchor not found!")
+          C37EOF
+
+      - name: "C22: UFS devfreq static isolation (fuse init + NULL guards)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C22EOF'
+          from pathlib import Path
+          T = chr(9)
+          p = Path("drivers/scsi/ufs/ufshcd.c")
+          s = p.read_text()
+
+          # ---- 1. FUSE ufshcd_devfreq_init(): print + return 0 at entry ----
+          a1 = ("static int ufshcd_devfreq_init(struct ufs_hba *hba)" + chr(10) +
+                "{" + chr(10) +
+                T + "struct list_head *clk_list = &hba->clk_list_head;")
+          b1 = ("static int ufshcd_devfreq_init(struct ufs_hba *hba)" + chr(10) +
+                "{" + chr(10) +
+                T + 'pr_info("[C22-DEVFREQ] devfreq disabled, static clock mode' + chr(92) + 'n");' + chr(10) +
+                T + "return 0;" + chr(10) +
+                chr(10) +
+                T + "struct list_head *clk_list = &hba->clk_list_head;")
+          assert s.count(a1) == 1, "devfreq_init anchor=%d" % s.count(a1)
+          s = s.replace(a1, b1, 1)
+          assert s.count("[C22-DEVFREQ]") == 1
+
+          # ---- 2a. NULL guard: ufshcd_clk_scaling_resume_work ----
+          # unique context: preceded by spin_unlock + blank line, followed by "}"
+          a2 = (T + "spin_unlock_irqrestore(hba->host->host_lock, irq_flags);" + chr(10) +
+                chr(10) +
+                T + "devfreq_resume_device(hba->devfreq);" + chr(10) +
+                "}")
+          b2 = (T + "spin_unlock_irqrestore(hba->host->host_lock, irq_flags);" + chr(10) +
+                chr(10) +
+                T + "/* C22: devfreq fused - hba->devfreq may be NULL */" + chr(10) +
+                T + "if (hba->devfreq)" + chr(10) +
+                T + T + "devfreq_resume_device(hba->devfreq);" + chr(10) +
+                "}")
+          assert s.count(a2) == 1, "resume_work anchor=%d" % s.count(a2)
+          s = s.replace(a2, b2, 1)
+
+          # ---- 2b. NULL guard: __ufshcd_suspend_clkscaling ----
+          a3 = ("static void __ufshcd_suspend_clkscaling(struct ufs_hba *hba)" + chr(10) +
+                "{" + chr(10) +
+                T + "unsigned long flags;" + chr(10) +
+                chr(10) +
+                T + "devfreq_suspend_device(hba->devfreq);")
+          b3 = ("static void __ufshcd_suspend_clkscaling(struct ufs_hba *hba)" + chr(10) +
+                "{" + chr(10) +
+                T + "unsigned long flags;" + chr(10) +
+                chr(10) +
+                T + "/* C22: devfreq fused - hba->devfreq may be NULL */" + chr(10) +
+                T + "if (hba->devfreq)" + chr(10) +
+                T + T + "devfreq_suspend_device(hba->devfreq);")
+          assert s.count(a3) == 1, "suspend anchor=%d" % s.count(a3)
+          s = s.replace(a3, b3, 1)
+
+          # ---- 2c. NULL guard: ufshcd_resume_clkscaling ----
+          a4 = (T + "if (resume)" + chr(10) +
+                T + T + "devfreq_resume_device(hba->devfreq);")
+          b4 = (T + "if (resume && hba->devfreq)" + chr(10) +
+                T + T + "devfreq_resume_device(hba->devfreq);")
+          assert s.count(a4) == 1, "resume_clkscaling anchor=%d" % s.count(a4)
+          s = s.replace(a4, b4, 1)
+
+          assert s.count("C22: devfreq fused") == 2, "guard count mismatch"
+          p.write_text(s)
+          print("ufshcd.c: devfreq fused + 3 NULL guards applied")
+          C22EOF
+          grep -c 'C22' drivers/scsi/ufs/ufshcd.c
+          echo "C22: devfreq static isolation applied"
+      - name: "C21-B: disable UFS clock gating (keep PHY/clocks ON)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C21BEOF'
+          from pathlib import Path
+          T = chr(9)
+          p = Path("drivers/scsi/ufs/ufs-qcom.c")
+          s = p.read_text()
+          # Original: hba->caps |= UFSHCD_CAP_CLK_GATING | ... ;
+          # We clear the whole caps assignment for the clkgating path so that
+          # ufshcd_is_clkgating_allowed() == false -> no gate_work/ungate_work
+          # -> no ufs_qcom_setup_clocks(on) PHY power cycle -> no rpmh_write BUG.
+          a = (T + "if (!host->disable_lpm) {" + chr(10) +
+               T + T + "hba->caps |= UFSHCD_CAP_CLK_GATING |" + chr(10) +
+               T + T + T + "UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |" + chr(10) +
+               T + T + T + "UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_AUTO_BKOPS_SUSPEND |" + chr(10) +
+               T + T + T + "UFSHCD_CAP_RPM_AUTOSUSPEND;")
+          b = (T + "if (!host->disable_lpm) {" + chr(10) +
+               T + T + "/* C21-B: disable UFS clock gating - PHY/clocks stay ON. */" + chr(10) +
+               T + T + 'pr_info("[C21-UFS] clock gating disabled (PHY always on, no rpmh_write)' + chr(92) + 'n");' + chr(10) +
+               T + T + "hba->caps &= ~UFSHCD_CAP_CLK_GATING;" + chr(10) +
+               T + T + "hba->caps |= UFSHCD_CAP_HIBERN8_WITH_CLK_GATING |" + chr(10) +
+               T + T + T + "UFSHCD_CAP_CLK_SCALING | UFSHCD_CAP_AUTO_BKOPS_SUSPEND |" + chr(10) +
+               T + T + T + "UFSHCD_CAP_RPM_AUTOSUSPEND;")
+          assert s.count(a) == 1, "ufs set_caps anchor=%d" % s.count(a)
+          s = s.replace(a, b, 1)
+          assert s.count("[C21-UFS]") == 1
+          p.write_text(s)
+          print("ufs-qcom.c: UFSHCD_CAP_CLK_GATING cleared")
+          C21BEOF
+          grep -n 'C21-UFS' drivers/scsi/ufs/ufs-qcom.c
+          echo "C21-B: UFS clock gating disabled"
+      - name: "C20: mm.h relax vm_write_begin assert + UEVENT enlarge + TEE probes"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C20EOF'
+          from pathlib import Path
+          T = chr(9)
+
+          # ---- P0-1: mm.h vm_write_begin: relax mmap_sem assert (KEEP seqcount) ----
+          p = Path("include/linux/mm.h")
+          h = p.read_text()
+          a = ("static inline void vm_write_begin(struct vm_area_struct *vma)" + chr(10) +
+               "{" + chr(10) +
+               "        /*" + chr(10) +
+               "         * Isolated vma might be freed without exclusive mmap_lock but" + chr(10) +
+               "         * speculative page fault handler still needs to know it was changed." + chr(10) +
+               "         */" + chr(10) +
+               "        if (!RB_EMPTY_NODE(&vma->vm_rb))" + chr(10) +
+               T + T + "WARN_ON_ONCE(!rwsem_is_locked(&(vma->vm_mm)->mmap_sem));")
+          b = ("static inline void vm_write_begin(struct vm_area_struct *vma)" + chr(10) +
+               "{" + chr(10) +
+               "        /*" + chr(10) +
+               "         * Isolated vma might be freed without exclusive mmap_lock but" + chr(10) +
+               "         * speculative page fault handler still needs to know it was changed." + chr(10) +
+               "         */" + chr(10) +
+               "        /* C20: relaxed assert - exit_mmap/free_pgtables does not hold" + chr(10) +
+               "         * mmap_sem (matches 4.19 vendor baseline behavior). Keep seqcount. */" + chr(10) +
+               "        if (!RB_EMPTY_NODE(&vma->vm_rb)) {" + chr(10) +
+               T + T + "static atomic64_t c20_spf_n;" + chr(10) +
+               T + T + "if (atomic64_inc_return(&c20_spf_n) <= 5)" + chr(10) +
+               T + T + T + 'pr_warn("[C20-MM] vm_write_begin w/o mmap_sem n=%lld vma=%px' + chr(92) + 'n", atomic64_read(&c20_spf_n), vma);' + chr(10) +
+               "        }")
+          assert h.count(a) == 1, "mm.h anchor=%d" % h.count(a)
+          h = h.replace(a, b, 1)
+          assert h.count("[C20-MM]") == 1
+          p.write_text(h)
+          print("mm.h: assert relaxed + [C20-MM] probe")
+
+          # ---- P0-2: kobject.h UEVENT enlarge (3 tabs after NUM_ENVP, verified) ----
+          p = Path("include/linux/kobject.h")
+          k = p.read_text()
+          k = k.replace("#define UEVENT_NUM_ENVP" + T + T + T + "32" + T,
+                        "#define UEVENT_NUM_ENVP" + T + T + T + "128" + T + "/* C20: 32->128 */" + T, 1)
+          k = k.replace("#define UEVENT_BUFFER_SIZE" + T + T + "2048" + T,
+                        "#define UEVENT_BUFFER_SIZE" + T + T + "8192" + T + "/* C20: 2048->8192 */" + T, 1)
+          assert T + T + T + "128" in k and T + T + "8192" in k
+          p.write_text(k)
+          print("kobject.h: ENVP=128 BUFFER=8192")
+
+          # ---- P1: qcom_scm.c mem-protection failure detail ----
+          p = Path("drivers/firmware/qcom_scm.c")
+          s = p.read_text()
+          a = ("static int __init scm_mem_protection_init(void)" + chr(10) +
+               "{" + chr(10) +
+               T + "return scm_mem_protection_init_do(__scm ? __scm->dev : NULL);" + chr(10) +
+               "}")
+          b = ("static int __init scm_mem_protection_init(void)" + chr(10) +
+               "{" + chr(10) +
+               T + "int __ret = scm_mem_protection_init_do(__scm ? __scm->dev : NULL);" + chr(10) +
+               T + 'pr_warn("[C20-SCM] mem_protection_init ret=%d scm_dev=%s' + chr(92) + 'n",' + chr(10) +
+               T + T + "__ret, __scm ? dev_name(__scm->dev) : " + chr(34) + "no-scm-dev" + chr(34) + ");" + chr(10) +
+               T + "return __ret;" + chr(10) +
+               "}")
+          assert s.count(a) == 1, "scm anchor=%d" % s.count(a)
+          s = s.replace(a, b, 1)
+          assert s.count("[C20-SCM]") == 1
+          p.write_text(s)
+          print("qcom_scm.c: [C20-SCM] mem-protection probe")
+
+          # ---- C40 v2 TEE probe pack (diagnostics only, zero behavior change) ----
+          # GPT audit fixes: P2-OUT full coverage via ioctl WRAPPER (all 14
+          # early returns logged); all probe blocks moved after declarations.
+          p = Path("drivers/misc/qseecom.c")
+          q = p.read_text()
+
+          # ===== C40-P2: ioctl wrapper (full IN/OUT coverage) =====
+          # Rename original -> __qseecom_ioctl (body untouched), add wrapper.
+          aI = ("long qseecom_ioctl(struct file *file," + chr(10) +
+                T + T + T + "unsigned int cmd, unsigned long arg)" + chr(10) +
+                "{" + chr(10) +
+                T + "int ret = 0;")
+          bI = ("long __qseecom_ioctl(struct file *file," + chr(10) +
+                T + T + T + "unsigned int cmd, unsigned long arg)" + chr(10) +
+                "{" + chr(10) +
+                T + "int ret = 0;")
+          assert q.count(aI) == 1, "ioctl sig anchor=%d" % q.count(aI)
+          q = q.replace(aI, bI, 1)
+
+          # wrapper injected right before the renamed function
+          WRAP = (
+            "/* C40 wrapper (P2): full-path IN/OUT coverage */" + chr(10) +
+            "long __qseecom_ioctl(struct file *file, unsigned int cmd," + chr(10) +
+            T + T + T + "unsigned long arg);" + chr(10) +
+            "long qseecom_ioctl(struct file *file," + chr(10) +
+            T + T + T + "unsigned int cmd, unsigned long arg)" + chr(10) +
+            "{" + chr(10) +
+            T + "long ret;" + chr(10) +
+            T + "int c40_p2_n;" + chr(10) +
+            T + "{ static atomic_t c40_p2 = ATOMIC_INIT(0);" + chr(10) +
+            T + "  c40_p2_n = atomic_inc_return(&c40_p2);" + chr(10) +
+            T + "  if (c40_p2_n <= 1000)" + chr(10) +
+            T + T + 'pr_info("[C40-P2] ioctl IN nr=%u comm=%.16s pid=%d n=%d' + chr(92) + 'n", _IOC_NR(cmd), current->comm, current->pid, c40_p2_n); }' + chr(10) +
+            T + "ret = __qseecom_ioctl(file, cmd, arg);" + chr(10) +
+            T + "{ static atomic_t c40_p2e = ATOMIC_INIT(0);" + chr(10) +
+            T + "  if (atomic_inc_return(&c40_p2e) <= 1000)" + chr(10) +
+            T + T + 'pr_info("[C40-P2] ioctl OUT ret=%ld nr=%u pid=%d n=%d comm=%.16s' + chr(92) + 'n", ret, _IOC_NR(cmd), current->pid, c40_p2_n, current->comm); }' + chr(10) +
+            T + "return ret;" + chr(10) +
+            "}" + chr(10) + chr(10))
+          q = q.replace(bI, WRAP + bI, 1)
+          assert q.count("[C40-P2] ioctl IN") == 1
+          assert q.count("[C40-P2] ioctl OUT") == 1
+          assert q.count("__qseecom_ioctl(file, cmd, arg);") == 1
+
+          # ===== C40-P4: __qseecom_scm_call2_locked ENTER/EXIT + EBUSY =====
+          aL = ("static int __qseecom_scm_call2_locked(uint32_t smc_id, struct scm_desc *desc)" + chr(10) +
+                "{" + chr(10) +
+                T + "int ret = 0;" + chr(10) +
+                T + "int retry_count = 0;" + chr(10) +
+                chr(10) +
+                T + "do {")
+          bL = ("static int __qseecom_scm_call2_locked(uint32_t smc_id, struct scm_desc *desc)" + chr(10) +
+                "{" + chr(10) +
+                T + "int ret = 0;" + chr(10) +
+                T + "int retry_count = 0;" + chr(10) +
+                T + "u64 c40_t0 = ktime_get_ns();" + chr(10) +
+                T + "int c40_firstr = 1;" + chr(10) +
+                chr(10) +
+                T + "do {" + chr(10) +
+                T + T + "if (c40_firstr) {" + chr(10) +
+                T + T + T + 'pr_info("[C40-P4] smc=0x%x ENTER comm=%.16s pid=%d' + chr(92) + 'n", smc_id, current->comm, current->pid);' + chr(10) +
+                T + T + T + "c40_firstr = 0;" + chr(10) +
+                T + T + "}")
+          assert q.count(aL) == 1, "P4 head anchor=%d" % q.count(aL)
+          q = q.replace(aL, bL, 1)
+          assert q.count("[C40-P4] smc=0x%x ENTER") == 1
+
+          aR = (T + "if (retry_count == 33)" + chr(10) +
+                T + T + T + 'pr_warn("secure world has been busy for 1 second!' + chr(92) + 'n");' + chr(10) +
+                T + "} while (((ret == -EBUSY) || (desc && (desc->ret[0] == -QSEE_RESULT_FAIL_APP_BUSY))) &&" + chr(10) +
+                T + T + T + "(retry_count++ < QSEECOM_SCM_EBUSY_MAX_RETRY));" + chr(10) +
+                T + "return ret;")
+          bR = (T + "if (retry_count == 33)" + chr(10) +
+                T + T + T + 'pr_warn("secure world has been busy for 1 second!' + chr(92) + 'n");' + chr(10) +
+                T + T + "if ((ret == -EBUSY) || (desc && (desc->ret[0] == -QSEE_RESULT_FAIL_APP_BUSY)))" + chr(10) +
+                T + T + T + 'pr_info("[C40-P4] smc=0x%x BUSY retry=%d ret=%d r0=%d' + chr(92) + 'n",' + chr(10) +
+                T + T + T + T + "smc_id, retry_count, ret, desc ? (int)desc->ret[0] : -1);" + chr(10) +
+                T + "} while (((ret == -EBUSY) || (desc && (desc->ret[0] == -QSEE_RESULT_FAIL_APP_BUSY))) &&" + chr(10) +
+                T + T + T + "(retry_count++ < QSEECOM_SCM_EBUSY_MAX_RETRY));" + chr(10) +
+                T + "{ static atomic_t c40_p4 = ATOMIC_INIT(0);" + chr(10) +
+                T + "  if (atomic_inc_return(&c40_p4) <= 200)" + chr(10) +
+                T + T + 'pr_info("[C40-P4] smc=0x%x EXIT ret=%d r0=%d r1=%d r2=%d dur=%lluus comm=%.16s' + chr(92) + 'n",' + chr(10) +
+                T + T + T + "smc_id, ret," + chr(10) +
+                T + T + T + "desc ? (int)desc->ret[0] : -1," + chr(10) +
+                T + T + T + "desc ? (int)desc->ret[1] : -1," + chr(10) +
+                T + T + T + "desc ? (int)desc->ret[2] : -1," + chr(10) +
+                T + T + T + "(ktime_get_ns() - c40_t0) / 1000, current->comm); }" + chr(10) +
+                T + "return ret;")
+          assert q.count(aR) == 1, "P4 tail anchor=%d" % q.count(aR)
+          q = q.replace(aR, bR, 1)
+          assert q.count("[C40-P4] smc=0x%x EXIT") == 1
+          assert q.count("BUSY retry=%d") == 1
+          assert q.count("ktime_get_ns() - c40_t0") == 1
+
+          # ===== C40-P3: qseecom_scm_call2 entry (AFTER declarations) =====
+          aP3 = (T + "phys_addr_t pa;" + chr(10) +
+                 chr(10) +
+                 T + "if (!req_buf || !resp_buf) {")
+          bP3 = (T + "phys_addr_t pa;" + chr(10) +
+                 chr(10) +
+                 T + "{ static atomic_t c20_tee = ATOMIC_INIT(0);" + chr(10) +
+                 T + "  if (atomic_inc_return(&c20_tee) <= 64)" + chr(10) +
+                 T + T + 'pr_info("[C20-TEE] scm_call2 svc=%u cmd=%u n=%d caller=%.16s pid=%d' + chr(92) + 'n", svc_id, tz_cmd_id, atomic_read(&c20_tee), current->comm, current->pid); }' + chr(10) +
+                 T + "{ static atomic_t c40_p3 = ATOMIC_INIT(0);" + chr(10) +
+                 T + "  if (atomic_inc_return(&c40_p3) <= 64)" + chr(10) +
+                 T + T + 'pr_info("[C40-P3] svc=%u tzcmd=%u qseos=%u comm=%.16s' + chr(92) + 'n", svc_id, tz_cmd_id, req_buf ? *(const uint32_t *)req_buf : 0, current->comm); }' + chr(10) +
+                 chr(10) +
+                 T + "if (!req_buf || !resp_buf) {")
+          assert q.count(aP3) == 1, "P3 anchor=%d" % q.count(aP3)
+          q = q.replace(aP3, bP3, 1)
+          assert q.count("[C20-TEE]") == 1
+          assert q.count("[C40-P3] svc=%u") == 1
+
+          # ===== C40-P1: qseecom_open identity (AFTER declarations) =====
+          aO = ("static int qseecom_open(struct inode *inode, struct file *file)" + chr(10) +
+                "{" + chr(10) +
+                T + "int ret = 0;" + chr(10) +
+                T + "struct qseecom_dev_handle *data;" + chr(10) +
+                chr(10) +
+                T + "data = kzalloc(sizeof(*data), GFP_KERNEL);")
+          bO = ("static int qseecom_open(struct inode *inode, struct file *file)" + chr(10) +
+                "{" + chr(10) +
+                T + "int ret = 0;" + chr(10) +
+                T + "struct qseecom_dev_handle *data;" + chr(10) +
+                chr(10) +
+                T + "{ " + 'pr_info("[C40-P1] open comm=%.16s pid=%d' + chr(92) + 'n", current->comm, current->pid); }' + chr(10) +
+                chr(10) +
+                T + "data = kzalloc(sizeof(*data), GFP_KERNEL);")
+          assert q.count(aO) == 1, "P1 anchor=%d" % q.count(aO)
+          q = q.replace(aO, bO, 1)
+          assert q.count("[C40-P1] open") == 1
+
+          # ===== C40-P5: qseecom_release (AFTER declarations) =====
+          aRl = (T + "bool free_private_data = true;" + chr(10) +
+                 chr(10) +
+                 T + "__qseecom_release_disable_clk(data);")
+          bRl = (T + "bool free_private_data = true;" + chr(10) +
+                 chr(10) +
+                 T + "{ " + 'pr_info("[C40-P5] release comm=%.16s pid=%d type=%d' + chr(92) + 'n", current->comm, current->pid,' + chr(10) +
+                 T + T + "file->private_data ? ((struct qseecom_dev_handle *)file->private_data)->type : -1); }" + chr(10) +
+                 chr(10) +
+                 T + "__qseecom_release_disable_clk(data);")
+          assert q.count(aRl) == 1, "P5 anchor=%d" % q.count(aRl)
+          q = q.replace(aRl, bRl, 1)
+          assert q.count("[C40-P5] release") == 1
+
+          p.write_text(q)
+          n1 = q.count("[C40-P1]"); n2 = q.count("[C40-P2]"); n3 = q.count("[C40-P3]")
+          n4 = q.count("[C40-P4]"); n5 = q.count("[C40-P5]")
+          print("qseecom.c: C40 v2 probe pack P1=%d P2=%d P3=%d P4=%d P5=%d" % (n1, n2, n3, n4, n5))
+          assert (n1, n2, n3, n4, n5) == (1, 2, 1, 3, 1), "probe line count mismatch"
+          # GPT audit fix: distinguish forward decl from definition (the old
+          # combined check q.count("__qseecom_ioctl(struct file") == 1 now
+          # counts 2 and would abort CI). Anchor each form exactly:
+          #   fwd decl = "long __qseecom_ioctl(struct file *file, unsigned int cmd," + LF + 3*TAB + "unsigned long arg);"
+          #   def sig  = "long __qseecom_ioctl(struct file *file," + LF  (fwd-decl line continues with " unsigned int cmd," so the LF anchor excludes it)
+          C40_FWD = ("long __qseecom_ioctl(struct file *file, unsigned int cmd," + chr(10) +
+                     T + T + T + "unsigned long arg);")
+          assert q.count(C40_FWD) == 1, "wrapper fwd decl missing"
+          assert q.count("long __qseecom_ioctl(struct file *file," + chr(10)) == 1, "renamed def sig"
+          assert q.count(".unlocked_ioctl = qseecom_ioctl,") == 1
+          C20EOF
+          echo "C20+C40 patches applied"
+          C40CNT=$(grep -c "C40-P" drivers/misc/qseecom.c)
+          echo "C40 probe lines: $C40CNT (expect 8)"
+          test "$C40CNT" = 8 || { echo "FATAL: C40 probe count mismatch"; exit 1; }
+          # GPT audit fix: distinguish forward decl from definition.
+          # fwd decl line: "long __qseecom_ioctl(struct file *file, unsigned int cmd,"
+          # def  sig line: "long __qseecom_ioctl(struct file *file," (line ends here)
+          C40FWD=$(grep -c '^long __qseecom_ioctl(struct file \*file, unsigned int cmd,$' drivers/misc/qseecom.c)
+          C40DEF=$(grep -c '^long __qseecom_ioctl(struct file \*file,$' drivers/misc/qseecom.c)
+          echo "C40 wrapper fwd decl: $C40FWD (expect 1), def sig: $C40DEF (expect 1)"
+          test "$C40FWD" = 1 -a "$C40DEF" = 1 || { echo "FATAL: wrapper fwd-decl/def mismatch"; exit 1; }
+          echo "C21-A stub: $(grep -c C21-AW8697 drivers/port_cas/aw8697_haptic/aw8697_stub.c)"
+          echo "C21-B caps: $(grep -c C21-UFS drivers/scsi/ufs/ufs-qcom.c)"
+          echo "C22 devfreq fuse: $(grep -c C22-DEVFREQ drivers/scsi/ufs/ufshcd.c)"
+          echo "C26 stmfts st,fts: $(grep -c 'st,fts' drivers/input/touchscreen/stmfts.c)"
+          echo "C32 ION __ffs gone: $(grep -c '__ffs(heap_id)' drivers/staging/android/ion/heaps/msm_ion.c) (expect 0)"
+          echo "C22 guards: $(grep -c "C22: devfreq fused" drivers/scsi/ufs/ufshcd.c)"
+
+      - name: "C5: source-level pinctrl bypass (force get_direction=IN)"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          python3 << 'C5EOF'
+          from pathlib import Path
+          p = Path("drivers/pinctrl/qcom/pinctrl-msm.c")
+          s = p.read_text()
+          a = "\tval = msm_readl_ctl(pctrl, g);\n\n\t/* 0 = output, 1 = input */"
+          b = "\tval = 0; /* C5: skip faulting MMIO CTL read (direction forced IN) */\n\n\t/* 0 = output, 1 = input */"
+          assert s.count(a) == 1, "C5 anchor count=%d" % s.count(a)
+          p.write_text(s.replace(a, b, 1))
+          print("C5 source patch applied: msm_readl_ctl -> val=0")
+          C5EOF
+      - name: Build kernel
+        run: |
+          set -o pipefail
+          cd kernel54
+          # 强制重编译 drivers/of/platform.c (P27-F1 probe patch applied in previous step)
+          rm -f out/drivers/of/platform.o out/drivers/of/built-in.a out/arch/arm64/boot/Image
+          rm -f out/drivers/soc/qcom/cmd-db.o out/drivers/regulator/rpmh-regulator.o
+          rm -f out/drivers/base/dd.o out/drivers/base/built-in.a
+          rm -f out/drivers/base/core.o out/drivers/scsi/ufs/ufs-qcom.o out/drivers/scsi/ufs/built-in.a
+          rm -f out/drivers/clk/qcom/common.o out/drivers/clk/qcom/built-in.a
+          rm -f out/lib/*.o out/mm/*.o out/lib/built-in.a out/mm/built-in.a
+          rm -f out/drivers/firmware/qcom_scm.o out/drivers/misc/qseecom.o
+          rm -f out/drivers/scsi/ufs/ufs-qcom.o out/drivers/scsi/ufs/ufshcd.o out/drivers/scsi/ufs/built-in.a
+          rm -f out/drivers/iommu/arm-smmu-qcom.o out/drivers/iommu/built-in.a out/drivers/iommu/arm-smmu-qcom.*.o
+          rm -f out/drivers/input/touchscreen/stmfts.o
+          rm -f out/drivers/staging/android/ion/heaps/msm_ion.o out/drivers/staging/android/ion/ion.o
+          rm -f out/drivers/staging/android/ion/ion.o out/drivers/port_cas/cas_qcom/bq27z561_fg.o
+          rm -f out/drivers/port_cas/aw8697_haptic/aw8697.o out/drivers/port_cas/aw8697_haptic/built-in.a
+          rm -f out/arch/arm64/mm/built-in.a
+          touch include/linux/mm.h include/linux/kobject.h drivers/firmware/qcom_scm.c drivers/misc/qseecom.c
+          touch drivers/of/platform.c
+          export ARCH=arm64
+          export LLVM=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CCACHE_DIR=$HOME/.cache/ccache
+          export CCACHE_COMPILERCHECK=content
+          export CC="ccache clang-14"
+          export CXX="ccache clang++-14"
+          export CCACHE_DIR=$HOME/.cache/ccache
+          ccache -z
+          # CACHE-FIX: masquerade clang/clang++ -> ccache (LLVM=1 overrides CC env,
+          # so the real compiler invocation must be intercepted via PATH).
+          mkdir -p /tmp/ccache-masquerade
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang++
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang-14
+          ln -sf $(which ccache) /tmp/ccache-masquerade/clang++-14
+          export PATH="/tmp/ccache-masquerade:$PATH"
+          echo "CACHE-FIX: masquerade ready: $(ls -l /tmp/ccache-masquerade | head -6)"
+          which clang; clang --version | head -1
+          export LD=ld.lld-14
+          export AR=llvm-ar-14
+          export NM=llvm-nm-14
+          export OBJCOPY=llvm-objcopy-14
+          export OBJDUMP=llvm-objdump-14
+          export STRIP=llvm-strip-14
+          export HOSTCC=clang-14
+          export HOSTLD=ld.lld-14
+          sudo ln -sf $(which ld.lld-14) /usr/local/bin/ld.lld
+          sudo ln -sf $(which llvm-ar-14) /usr/local/bin/llvm-ar
+          sudo ln -sf $(which llvm-nm-14) /usr/local/bin/llvm-nm
+          sudo ln -sf $(which llvm-objcopy-14) /usr/local/bin/llvm-objcopy
+          sudo ln -sf $(which llvm-objdump-14) /usr/local/bin/llvm-objdump
+          sudo ln -sf $(which llvm-strip-14) /usr/local/bin/llvm-strip
+          # CACHE-FIX: removed bare clang symlink (was bypassing ccache)
+          # 如果 out 目录没有 .config，执行完整配置流程
+          if [ ! -f out/.config ]; then
+            echo "=== 首次配置 ==="
+            make O=out gki_defconfig
+            if [ -f arch/arm64/configs/vendor/kona_QGKI.config ]; then
+              cd out && ../scripts/kconfig/merge_config.sh -m .config ../arch/arm64/configs/vendor/kona_QGKI.config && cd ..
+            fi
+            bash scripts/config --file out/.config --enable I2C
+            bash scripts/config --file out/.config --enable POWER_SUPPLY
+            bash scripts/config --file out/.config --enable INPUT
+            bash scripts/config --file out/.config --enable INPUT_MISC
+            bash scripts/config --file out/.config --enable MHI_BUS
+            bash scripts/config --file out/.config --enable SM_GCC_KONA
+            bash scripts/config --file out/.config --enable QCOM_PDC
+            bash scripts/config --file out/.config --enable SCSI_UFS_QCOM
+            bash scripts/config --file out/.config --enable SCSI_UFSHCD_PLATFORM
+            bash scripts/config --file out/.config --disable USB_PD_POLICY
+          else
+            echo "=== 缓存命中，使用已有 .config ==="
+          fi
+          # ====== 强制启用 earlycon/console 配置 (每次都执行, 幂等) ======
+          echo "=== 启用 SERIAL_MSM_GENI_CONSOLE (earlycon + console) ==="
+          # v6: 恢复串口驱动 + 禁用 EFI stub (XBL 不认 MZ 头)
+          bash scripts/config --file out/.config --enable ARCH_QCOM
+          bash scripts/config --file out/.config --enable MSM_GENI_SE
+          bash scripts/config --file out/.config --enable SERIAL_MSM_GENI
+          bash scripts/config --file out/.config --enable SERIAL_MSM_GENI_CONSOLE
+          bash scripts/config --file out/.config --disable QCOM_GENI_SE
+          # 强制关闭 EFI stub - XBL 只认纯 ARM64 Image
+          bash scripts/config --file out/.config --disable EFI
+          bash scripts/config --file out/.config --disable EFI_STUB
+          bash scripts/config --file out/.config --disable EFI_ARM_STUB
+          # v8: 禁用 DRM_MSM 显示驱动 (排除 DPU/MDSS 早期静默崩溃)
+          bash scripts/config --file out/.config --disable DRM_MSM
+          bash scripts/config --file out/.config --enable REGULATOR_RPMH_VENDOR
+          bash scripts/config --file out/.config --enable QCOM_COMMAND_DB
+          bash scripts/config --file out/.config --disable LTO_CLANG
+          bash scripts/config --file out/.config --enable LTO_NONE
+          # C24-1: disable module-signature FORCE (GKI key != A16 vendor key)
+          #   MODULE_SIG kept on (unsigned -> taint) but FORCE off (no reject)
+          bash scripts/config --file out/.config --disable MODULE_SIG_FORCE
+          # C24-3: EROFS (A16 system partition). ZIP auto-selects LZ4_DECOMPRESS.
+          #   NOTE: CONFIG_EROFS_FS_ZIP_LZ4 does NOT exist in 5.4 GKI Kconfig.
+          bash scripts/config --file out/.config --enable EROFS_FS
+          bash scripts/config --file out/.config --enable EROFS_FS_ZIP
+          # C26-1: touch driver (fts@49 compatible="st,fts"; our driver must bind it)
+          bash scripts/config --file out/.config --enable INPUT_TOUCHSCREEN
+          bash scripts/config --file out/.config --enable TOUCHSCREEN_STMFTS
+          bash scripts/config --file out/.config --enable ION_MSM_HEAPS
+          bash scripts/config --file out/.config --enable ION_SYSTEM_HEAP
+          # 强制重算依赖
+      # ===== V1PP: 应用 4 份冻结 diff（含基线 SHA256 前置校验） =====
+      - name: "V1PP: verify baseline + apply 4 frozen diffs"
+        run: |
+          set -euo pipefail
+          cd kernel54
+          mkdir -p /tmp/v1pp_diff
+
+          echo "=== [1/5] 基线 SHA256 校验 ==="
+          FAIL=0
+          ACT=$(sha256sum drivers/soc/qcom/crypto-qti-common.c | awk '{print $1}')
+          if [ "$ACT" = "55ca54a21443afab00f4344312d47916fff2fbc2cdc76f0cdccac0a151425a42" ]; then
+            echo "  OK   drivers/soc/qcom/crypto-qti-common.c"
+          else
+            echo "  FAIL drivers/soc/qcom/crypto-qti-common.c expected 55ca54a21443afab00f4344312d47916fff2fbc2cdc76f0cdccac0a151425a42 got $ACT"
+            FAIL=1
+          fi
+          ACT=$(sha256sum drivers/scsi/ufs/ufshcd-crypto-qti.c | awk '{print $1}')
+          if [ "$ACT" = "d284a062f261de66a28ca9e3a7b61f638429f40549ab618544190a18cf126511" ]; then
+            echo "  OK   drivers/scsi/ufs/ufshcd-crypto-qti.c"
+          else
+            echo "  FAIL drivers/scsi/ufs/ufshcd-crypto-qti.c expected d284a062f261de66a28ca9e3a7b61f638429f40549ab618544190a18cf126511 got $ACT"
+            FAIL=1
+          fi
+          ACT=$(sha256sum drivers/soc/qcom/crypto-qti-tz.c | awk '{print $1}')
+          if [ "$ACT" = "04df41dd260911fc4787d31d8f0d66ca4665a0c85b0b99c882cb7391f54ab5f6" ]; then
+            echo "  OK   drivers/soc/qcom/crypto-qti-tz.c"
+          else
+            echo "  FAIL drivers/soc/qcom/crypto-qti-tz.c expected 04df41dd260911fc4787d31d8f0d66ca4665a0c85b0b99c882cb7391f54ab5f6 got $ACT"
+            FAIL=1
+          fi
+          ACT=$(sha256sum drivers/firmware/qcom_scm-smc.c | awk '{print $1}')
+          if [ "$ACT" = "c72e9d7f9084ae1b1b8b3f49248afc7a8dc6fed6dfccd8145a27130973d36dbe" ]; then
+            echo "  OK   drivers/firmware/qcom_scm-smc.c"
+          else
+            echo "  FAIL drivers/firmware/qcom_scm-smc.c expected c72e9d7f9084ae1b1b8b3f49248afc7a8dc6fed6dfccd8145a27130973d36dbe got $ACT"
+            FAIL=1
+          fi
+          if [ "$FAIL" = "1" ]; then
+            echo "BASELINE MISMATCH - abort"
+            exit 1
+          fi
+          echo "=== 基线校验通过 ==="
+
+          echo "=== [2/5] 解码 4 份 diff ==="
+          base64 -d > /tmp/v1pp_diff/crypto-qti-common.c.diff <<'B64EOF'
+          LS0tIGNyeXB0by1xdGktY29tbW9uLmMub3JpZwkyMDI2LTEyLTE2IDEyOjU2OjQ3Ljk1NjA0ODM0MSArMDAwMAorKysgY3J5cHRv
+          LXF0aS1jb21tb24uYwkyMDI2LTEyLTE2IDEyOjU3OjI3LjU3OTM4NTYyMiArMDAwMApAQCAtMTIzLDExICsxMjMsMTUgQEAKIAlp
+          bnQgZXJyID0gMDsKIAlzdHJ1Y3QgY3J5cHRvX3ZvcHNfcXRpX2VudHJ5ICppY2VfZW50cnk7CiAKKwlwcl9pbmZvKCJbVjFQUC1Q
+          YV0gQ1FUSS1JTklUIGVudGVyXG4iKTsKKwogCWljZV9lbnRyeSA9IGRldm1fa3phbGxvYyhkZXYsCiAJCXNpemVvZihzdHJ1Y3Qg
+          Y3J5cHRvX3ZvcHNfcXRpX2VudHJ5KSwKIAkJR0ZQX0tFUk5FTCk7Ci0JaWYgKCFpY2VfZW50cnkpCisJaWYgKCFpY2VfZW50cnkp
+          IHsKKwkJcHJfaW5mbygiW1YxUFAtUGIxXSBDUVRJLUlOSVQgZXhpdD1FTk9NRU1cbiIpOwogCQlyZXR1cm4gLUVOT01FTTsKKwl9
+          CiAKIAlpY2VfZW50cnktPmljZW1taW9fYmFzZSA9IG1taW9fYmFzZTsKIAlpY2VfZW50cnktPmh3a21fc2xhdmVfbW1pb19iYXNl
+          ID0gaHdrbV9zbGF2ZV9tbWlvX2Jhc2U7CkBAIC0xMzYsMjEgKzE0MCwyOCBAQAogCWVyciA9IGljZV9jaGVja192ZXJzaW9uKGlj
+          ZV9lbnRyeSk7CiAJaWYgKGVycikgewogCQlwcl9lcnIoIiVzOiBjaGVjayB2ZXJzaW9uIGZhaWxlZCwgZXJyICVkXG4iLCBfX2Z1
+          bmNfXywgZXJyKTsKKwkJcHJfaW5mbygiW1YxUFAtUGIyXSBDUVRJLUlOSVQgZXhpdD1WRVJTSU9OIGVycj0lZFxuIiwgZXJyKTsK
+          IAkJcmV0dXJuIGVycjsKIAl9CiAKIAllcnIgPSBpY2VfY2hlY2tfZnVzZV9zZXR0aW5nKGljZV9lbnRyeSk7Ci0JaWYgKGVycikK
+          KwlpZiAoZXJyKSB7CisJCXByX2luZm8oIltWMVBQLVBiM10gQ1FUSS1JTklUIGV4aXQ9RlVTRSBlcnI9JWRcbiIsIGVycik7CiAJ
+          CXJldHVybiBlcnI7CisJfQogCiAjaWYgSVNfRU5BQkxFRChDT05GSUdfUVRJX0NSWVBUT19GREUpCiAJZXJyID0gY3J5cHRvX3F0
+          aV9pY2VfaW5pdF9mZGVfbm9kZShkZXYpOwotCWlmIChlcnIpCisJaWYgKGVycikgeworCQlwcl9pbmZvKCJbVjFQUC1QYjRdIENR
+          VEktSU5JVCBleGl0PUZERSBlcnI9JWRcbiIsIGVycik7CiAJCXJldHVybiBlcnI7CisJfQogI2VuZGlmCiAKIAkqcHJpdl9kYXRh
+          ID0gKHZvaWQgKilpY2VfZW50cnk7CiAKKwlwcl9pbmZvKCJbVjFQUC1QYl0gQ1FUSS1JTklUIHByaXZfc2V0PSVkXG4iLCBpY2Vf
+          ZW50cnkgIT0gTlVMTCk7CisKIAlyZXR1cm4gZXJyOwogfQogRVhQT1JUX1NZTUJPTChjcnlwdG9fcXRpX2luaXRfY3J5cHRvKTsK
+          B64EOF
+          base64 -d > /tmp/v1pp_diff/ufshcd-crypto-qti.c.diff <<'B64EOF'
+          LS0tIHVmc2hjZC1jcnlwdG8tcXRpLmMub3JpZwkyMDI2LTEyLTE2IDEyOjU2OjQ3Ljk3MjcxNTAxMCArMDAwMAorKysgdWZzaGNk
+          LWNyeXB0by1xdGkuYwkyMDI2LTEyLTE2IDEzOjA4OjE1LjEwNjExNjc5NiArMDAwMApAQCAtMTI4LDMzICsxMjgsNTggQEAKIAlp
+          bnQgZXJyID0gMDsKIAl1OCBkYXRhX3VuaXRfbWFzazsKIAlpbnQgY3J5cHRvX2FsZ19pZDsKKwlib29sIGVuLCBzbCwgY2E7CisK
+          Kwlwcl9pbmZvKCJbVjFQUC1QYzFdIENRVEktS1NNIGVudGVyIHNsb3Q9JXUgd3JhcHBlZD0lZFxuIiwKKwkJc2xvdCwga2V5LT5p
+          c19od193cmFwcGVkKTsKIAogCWNyeXB0b19hbGdfaWQgPSB1ZnNoY2RfY3J5cHRvX2NhcF9maW5kKGhiYSwga2V5LT5jcnlwdG9f
+          bW9kZSwKIAkJCQkJICAgICAgIGtleS0+ZGF0YV91bml0X3NpemUpOwogCi0JaWYgKCF1ZnNoY2RfaXNfY3J5cHRvX2VuYWJsZWQo
+          aGJhKSB8fAotCSAgICAhdWZzaGNkX2tleXNsb3RfdmFsaWQoaGJhLCBzbG90KSB8fAotCSAgICAhaWNlX2NhcF9pZHhfdmFsaWQo
+          aGJhLCBjcnlwdG9fYWxnX2lkKSkKKwllbiA9IHVmc2hjZF9pc19jcnlwdG9fZW5hYmxlZChoYmEpOworCWlmICghZW4pIHsKKwkJ
+          cHJfaW5mbygiW1YxUFAtUGMxYl0gQ1FUSS1LU00gZWFybHk9ZW5cbiIpOwogCQlyZXR1cm4gLUVJTlZBTDsKKwl9CisKKwlzbCA9
+          IHVmc2hjZF9rZXlzbG90X3ZhbGlkKGhiYSwgc2xvdCk7CisJaWYgKCFzbCkgeworCQlwcl9pbmZvKCJbVjFQUC1QYzFiXSBDUVRJ
+          LUtTTSBlYXJseT1zbG90IHNsb3Q9JXVcbiIsIHNsb3QpOworCQlyZXR1cm4gLUVJTlZBTDsKKwl9CisKKwljYSA9IGljZV9jYXBf
+          aWR4X3ZhbGlkKGhiYSwgY3J5cHRvX2FsZ19pZCk7CisJaWYgKCFjYSkgeworCQlwcl9pbmZvKCJbVjFQUC1QYzFiXSBDUVRJLUtT
+          TSBlYXJseT1jYXAgY2FwaWQ9JWRcbiIsCisJCQljcnlwdG9fYWxnX2lkKTsKKwkJcmV0dXJuIC1FSU5WQUw7CisJfQogCiAJZGF0
+          YV91bml0X21hc2sgPSBnZXRfZGF0YV91bml0X3NpemVfbWFzayhrZXktPmRhdGFfdW5pdF9zaXplKTsKIAogCWlmICghKGRhdGFf
+          dW5pdF9tYXNrICYKLQkgICAgICBoYmEtPmNyeXB0b19jYXBfYXJyYXlbY3J5cHRvX2FsZ19pZF0uc2R1c19tYXNrKSkKKwkgICAg
+          ICBoYmEtPmNyeXB0b19jYXBfYXJyYXlbY3J5cHRvX2FsZ19pZF0uc2R1c19tYXNrKSkgeworCQlwcl9pbmZvKCJbVjFQUC1QYzFj
+          XSBDUVRJLUtTTSBlYXJseSBkdXMgbWFzaz0weCV4XG4iLAorCQkJZGF0YV91bml0X21hc2spOwogCQlyZXR1cm4gLUVJTlZBTDsK
+          Kwl9CiAKIAlpZiAoIWhiYS0+cG1fb3BfaW5fcHJvZ3Jlc3MpCiAJCXBtX3J1bnRpbWVfZ2V0X3N5bmMoaGJhLT5kZXYpOwogCWVy
+          ciA9IHVmc2hjZF9ob2xkKGhiYSwgZmFsc2UpOwogCWlmIChlcnIpIHsKIAkJcHJfZXJyKCIlczogZmFpbGVkIHRvIGVuYWJsZSBj
+          bG9ja3MsIGVyciAlZFxuIiwgX19mdW5jX18sIGVycik7CisJCXByX2luZm8oIltWMVBQLVBjMWRdIENRVEktS1NNIGVhcmx5IGNs
+          ayBlcnI9JWRcbiIsIGVycik7CiAJCWdvdG8gb3V0OwogCX0KIAorCXByX2luZm8oIltWMVBQLVBjMl0gQ1FUSS1LU00gY2FsbCBw
+          cml2X3NldD0lZFxuIiwKKwkJaGJhLT5jcnlwdG9fdm9wcy0+cHJpdiAhPSBOVUxMKTsKIAllcnIgPSBjcnlwdG9fcXRpX2tleXNs
+          b3RfcHJvZ3JhbShoYmEtPmNyeXB0b192b3BzLT5wcml2LCBrZXksIHNsb3QsCiAJCQkJCWRhdGFfdW5pdF9tYXNrLCBjcnlwdG9f
+          YWxnX2lkKTsKIAlpZiAoZXJyKQogCQlwcl9lcnIoIiVzOiBmYWlsZWQgd2l0aCBlcnJvciAlZFxuIiwgX19mdW5jX18sIGVycik7
+          CisJcHJfaW5mbygiW1YxUFAtUGMyYl0gQ1FUSS1LU00gcmV0PSVkXG4iLCBlcnIpOwogCiAJdWZzaGNkX3JlbGVhc2UoaGJhKTsK
+          IG91dDoK
+          B64EOF
+          base64 -d > /tmp/v1pp_diff/crypto-qti-tz.c.diff <<'B64EOF'
+          LS0tIGNyeXB0by1xdGktdHouYy5vcmlnCTIwMjYtMTItMTYgMTI6NTY6NDcuOTkyNzE1MDEyICswMDAwCisrKyBjcnlwdG8tcXRp
+          LXR6LmMJMjAyNi0xMi0xNiAxMjo1ODoxNS40NTI3MjM3MjUgKzAwMDAKQEAgLTQzLDE0ICs0MywxNyBAQAogCWludCBlcnIgPSAw
+          OwogCXN0cnVjdCBxdGVlX3NobSBzaG07CiAJaW50IGk7CisJYm9vbCBlbW1jOwogCXVuaW9uIHsKIAkJdTggYnl0ZXNbQkxLX0NS
+          WVBUT19NQVhfV1JBUFBFRF9LRVlfU0laRV07CiAJCXUzMiB3b3Jkc1tCTEtfQ1JZUFRPX01BWF9XUkFQUEVEX0tFWV9TSVpFIC8g
+          c2l6ZW9mKHUzMildOwogCX0ga2V5X25ldzsKIAogCWVyciA9IHF0ZWVfc2htYnJpZGdlX2FsbG9jYXRlX3NobShrZXktPnNpemUs
+          ICZzaG0pOwotCWlmIChlcnIpCisJaWYgKGVycikgeworCQlwcl9pbmZvKCJbVjFQUC1QZDBdIENRVEktVFogc2htX2FsbG9jX2Zh
+          aWw9JWRcbiIsIGVycik7CiAJCXJldHVybiAtRU5PTUVNOworCX0KIAogCW1lbWNweShrZXlfbmV3LmJ5dGVzLCBrZXktPnJhdywg
+          a2V5LT5zaXplKTsKIAlpZiAoIWtleS0+aXNfaHdfd3JhcHBlZCkgewpAQCAtNjEsNyArNjQsMTIgQEAKIAltZW1jcHkoc2htLnZh
+          ZGRyLCBrZXlfbmV3LmJ5dGVzLCBrZXktPnNpemUpOwogCXF0ZWVfc2htYnJpZGdlX2ZsdXNoX3NobV9idWYoJnNobSk7CiAKLQlp
+          ZiAoaXNfYm9vdF9kZXZfdHlwZV9lbW1jKCkpCisJZW1tYyA9IGlzX2Jvb3RfZGV2X3R5cGVfZW1tYygpOworCisJcHJfaW5mbygi
+          W1YxUFAtUGRdIENRVEktVFogc2NtX2NhbGwgc2xvdD0ldSBkdXM9MHgleCB3cmFwcGVkPSVkIGVtbWM9JWRcbiIsCisJCXNsb3Qs
+          IGRhdGFfdW5pdF9tYXNrLCBrZXktPmlzX2h3X3dyYXBwZWQsIGVtbWMpOworCisJaWYgKGVtbWMpCiAJCWVyciA9IHFjb21fc2Nt
+          X2NvbmZpZ19zZXRfaWNlX2tleShzbG90LCBzaG0ucGFkZHIsIGtleS0+c2l6ZSwKIAkJCQkJCUlDRV9DSVBIRVJfTU9ERV9YVFNf
+          MjU2LAogCQkJCQkJZGF0YV91bml0X21hc2ssIFNEQ0NfQ0UpOwpAQCAtNjksNiArNzcsNyBAQAogCQllcnIgPSBxY29tX3NjbV9j
+          b25maWdfc2V0X2ljZV9rZXkoc2xvdCwgc2htLnBhZGRyLCBrZXktPnNpemUsCiAJCQkJCQlJQ0VfQ0lQSEVSX01PREVfWFRTXzI1
+          NiwKIAkJCQkJCWRhdGFfdW5pdF9tYXNrLCBVRlNfQ0UpOworCXByX2luZm8oIltWMVBQLVBkMl0gQ1FUSS1UWiBzY21fcmV0PSVk
+          IHNsb3Q9JXVcbiIsIGVyciwgc2xvdCk7CiAJaWYgKGVycikKIAkJcHJfZXJyKCIlczpTQ00gY2FsbCBFcnJvcjogMHgleCBzbG90
+          ICVkXG4iLAogCQkJCV9fZnVuY19fLCBlcnIsIHNsb3QpOwo=
+          B64EOF
+          base64 -d > /tmp/v1pp_diff/qcom_scm-smc.c.diff <<'B64EOF'
+          LS0tIHFjb21fc2NtLXNtYy5jLm9yaWcJMjAyNi0xMi0xNiAxMjo1Njo0OC4wMTYwNDgzNDcgKzAwMDAKKysrIHFjb21fc2NtLXNt
+          Yy5jCTIwMjYtMTItMTYgMTM6MDc6MjguMTM2MTEyMTE3ICswMDAwCkBAIC03NzYsNiArNzc2LDkgQEAKICNpZiBJU19FTkFCTEVE
+          KENPTkZJR19RQ09NX1NDTV9RQ1BFKQogCXNjbV9jYWxsX3FjcGUoc21jLCByZXMsIGF0b21pYyk7CiAjZWxzZQorCWlmIChzbWMt
+          PmFbMF0gPT0gMHg0MjAwMTAwNVVMIHx8IHNtYy0+YVswXSA9PSAweDAyMDAxMDA1VUwpCisJCXByX2luZm8oIltWMVBQLVBmXSBJ
+          Q0UgU01DIGZuPTB4JWx4XG4iLAorCQkJKHVuc2lnbmVkIGxvbmcpc21jLT5hWzBdKTsKIAlkbyB7CiAJCWFybV9zbWNjY19zbWNf
+          cXVpcmsoYTAsIHNtYy0+YVsxXSwgc21jLT5hWzJdLCBzbWMtPmFbM10sCiAJCQkJICAgIHNtYy0+YVs0XSwgc21jLT5hWzVdLCBx
+          dWlyay5zdGF0ZS5hNiwKQEAgLTc4NSw2ICs3ODgsOSBAQAogCQkJYTAgPSByZXMtPmEwOwogCiAJfSB3aGlsZSAocmVzLT5hMCA9
+          PSBRQ09NX1NDTV9JTlRFUlJVUFRFRCk7CisJaWYgKHNtYy0+YVswXSA9PSAweDQyMDAxMDA1VUwgfHwgc21jLT5hWzBdID09IDB4
+          MDIwMDEwMDVVTCkKKwkJcHJfaW5mbygiW1YxUFAtUGYyXSBJQ0UgU01DIHJldD0weCVseFxuIiwKKwkJCSh1bnNpZ25lZCBsb25n
+          KXJlcy0+YTApOwogI2VuZGlmCiAJaWYgKHRyYWNlKQogCQl0cmFjZV9zY21fY2FsbChzbWMtPmEsIHJlcywga3RpbWVfdXNfZGVs
+          dGEoa3RpbWVfZ2V0KCksIHRpbWUpKTsKQEAgLTk5Nyw2ICsxMDAzLDkgQEAKIAljbWQtPmJ1Zl9vZmZzZXQgPSBjcHVfdG9fbGUz
+          MihzaXplb2YoKmNtZCkpOwogCWNtZC0+cmVzcF9oZHJfb2Zmc2V0ID0gY3B1X3RvX2xlMzIoc2l6ZW9mKCpjbWQpICsgY21kX2xl
+          bik7CiAJY21kLT5pZCA9IGNwdV90b19sZTMyKExFR0FDWV9GVU5DTlVNKGRlc2MtPnN2YywgZGVzYy0+Y21kKSk7CisJaWYgKGRl
+          c2MtPnN2YyA9PSAweDEwICYmIGRlc2MtPmNtZCA9PSAweDA1KQorCQlwcl9pbmZvKCJbVjFQUC1QZkxdIElDRSBsZWdhY3lfY21k
+          X2lkPTB4JXhcbiIsCisJCQlsZTMyX3RvX2NwdShjbWQtPmlkKSk7CiAKIAlhcmdfYnVmID0gbGVnYWN5X2dldF9jb21tYW5kX2J1
+          ZmZlcihjbWQpOwogCWZvciAoaSA9IDA7IGkgPCBhcmdsZW47IGkrKykKQEAgLTEwMTYsNiArMTAyNSw5IEBACiAKIAltdXRleF9s
+          b2NrKCZxY29tX3NjbV9sb2NrKTsKIAlfX3Fjb21fc2NtX2NhbGxfZG8oJnNtYywgJnJlcyk7CisJaWYgKGRlc2MtPnN2YyA9PSAw
+          eDEwICYmIGRlc2MtPmNtZCA9PSAweDA1KQorCQlwcl9pbmZvKCJbVjFQUC1QZkwyXSBJQ0UgbGVnYWN5X3JldD0weCVseCBsZWdh
+          Y3lfc21jX2ZpZD0weCVseFxuIiwKKwkJCSh1bnNpZ25lZCBsb25nKXJlcy5hMCwgKHVuc2lnbmVkIGxvbmcpc21jLmFbMF0pOwog
+          CWlmIChyZXMuYTAgPCAwKQogCQlyZXQgPSBxY29tX3NjbV9yZW1hcF9lcnJvcihyZXMuYTApOwogCW11dGV4X3VubG9jaygmcWNv
+          bV9zY21fbG9jayk7Cg==
+          B64EOF
+          echo "=== diff 解码完成 ==="
+          ls -la /tmp/v1pp_diff/
+
+          echo "=== [3/5] 应用补丁 ==="
+          cp drivers/soc/qcom/crypto-qti-common.c /tmp/crypto-qti-common.c.bak
+          patch -p0 --no-backup-if-mismatch -i /tmp/v1pp_diff/crypto-qti-common.c.diff drivers/soc/qcom/crypto-qti-common.c
+          cp drivers/scsi/ufs/ufshcd-crypto-qti.c /tmp/ufshcd-crypto-qti.c.bak
+          patch -p0 --no-backup-if-mismatch -i /tmp/v1pp_diff/ufshcd-crypto-qti.c.diff drivers/scsi/ufs/ufshcd-crypto-qti.c
+          cp drivers/soc/qcom/crypto-qti-tz.c /tmp/crypto-qti-tz.c.bak
+          patch -p0 --no-backup-if-mismatch -i /tmp/v1pp_diff/crypto-qti-tz.c.diff drivers/soc/qcom/crypto-qti-tz.c
+          cp drivers/firmware/qcom_scm-smc.c /tmp/qcom_scm-smc.c.bak
+          patch -p0 --no-backup-if-mismatch -i /tmp/v1pp_diff/qcom_scm-smc.c.diff drivers/firmware/qcom_scm-smc.c
+
+          echo "=== [4/5] 补丁后 SHA256 校验 ==="
+          FAIL=0
+          ACT=$(sha256sum drivers/soc/qcom/crypto-qti-common.c | awk '{print $1}')
+          if [ "$ACT" = "b2e6a58843520264df338a8073ca5c49ff2d864bd2f77059c7a4410ceab8c22b" ]; then
+            echo "  OK   drivers/soc/qcom/crypto-qti-common.c"
+          else
+            echo "  FAIL drivers/soc/qcom/crypto-qti-common.c expected b2e6a58843520264df338a8073ca5c49ff2d864bd2f77059c7a4410ceab8c22b got $ACT"
+            FAIL=1
+          fi
+          ACT=$(sha256sum drivers/scsi/ufs/ufshcd-crypto-qti.c | awk '{print $1}')
+          if [ "$ACT" = "dcf7eabfecec1f6d3b382341091c692be59e12add3bd491fbb5604499fa8c4c0" ]; then
+            echo "  OK   drivers/scsi/ufs/ufshcd-crypto-qti.c"
+          else
+            echo "  FAIL drivers/scsi/ufs/ufshcd-crypto-qti.c expected dcf7eabfecec1f6d3b382341091c692be59e12add3bd491fbb5604499fa8c4c0 got $ACT"
+            FAIL=1
+          fi
+          ACT=$(sha256sum drivers/soc/qcom/crypto-qti-tz.c | awk '{print $1}')
+          if [ "$ACT" = "2587512d2942debbf60b6df6aba0f4d6840669e1d44b881db063a49c253f422d" ]; then
+            echo "  OK   drivers/soc/qcom/crypto-qti-tz.c"
+          else
+            echo "  FAIL drivers/soc/qcom/crypto-qti-tz.c expected 2587512d2942debbf60b6df6aba0f4d6840669e1d44b881db063a49c253f422d got $ACT"
+            FAIL=1
+          fi
+          ACT=$(sha256sum drivers/firmware/qcom_scm-smc.c | awk '{print $1}')
+          if [ "$ACT" = "5f47c3749ccdad8bfc3a497f11767e11aa342fceb72d2479028ba72bbb6c5075" ]; then
+            echo "  OK   drivers/firmware/qcom_scm-smc.c"
+          else
+            echo "  FAIL drivers/firmware/qcom_scm-smc.c expected 5f47c3749ccdad8bfc3a497f11767e11aa342fceb72d2479028ba72bbb6c5075 got $ACT"
+            FAIL=1
+          fi
+          if [ "$FAIL" = "1" ]; then
+            echo "PATCHED SHA256 MISMATCH - abort"
+            exit 1
+          fi
+          echo "=== 补丁后校验通过 ==="
+
+          echo "=== [5/5] 探针计数（期望 6+8+3+4=21）==="
+          TOT=0
+          N=$(grep -c 'V1PP-' drivers/soc/qcom/crypto-qti-common.c || true)
+          echo "  drivers/soc/qcom/crypto-qti-common.c : $N"
+          TOT=$((TOT+N))
+          N=$(grep -c 'V1PP-' drivers/scsi/ufs/ufshcd-crypto-qti.c || true)
+          echo "  drivers/scsi/ufs/ufshcd-crypto-qti.c : $N"
+          TOT=$((TOT+N))
+          N=$(grep -c 'V1PP-' drivers/soc/qcom/crypto-qti-tz.c || true)
+          echo "  drivers/soc/qcom/crypto-qti-tz.c : $N"
+          TOT=$((TOT+N))
+          N=$(grep -c 'V1PP-' drivers/firmware/qcom_scm-smc.c || true)
+          echo "  drivers/firmware/qcom_scm-smc.c : $N"
+          TOT=$((TOT+N))
+          echo "  TOTAL=$TOT"
+          if [ "$TOT" -ne 21 ]; then
+            echo "PROBE COUNT MISMATCH (expected 21)"; exit 1
+          fi
+          echo "=== V1PP 探针注入完成 ==="
+          make O=out ARCH=arm64 olddefconfig
+          echo "=== 验证关键 CONFIG ==="
+          for cfg in \
+              CONFIG_SCSI_UFSHCD_QTI \
+              CONFIG_SCSI_UFS_QCOM \
+              CONFIG_SM_GCC_KONA \
+              CONFIG_QCOM_PDC \
+              CONFIG_ARM_SMMU \
+              CONFIG_QCOM_RPMH \
+              CONFIG_QCOM_CLK_RPMH \
+              CONFIG_QCOM_SCM \
+              CONFIG_QCOM_SMEM \
+              CONFIG_PINCTRL_KONA \
+              CONFIG_INTERCONNECT_QCOM_KONA \
+              CONFIG_COMMON_CLK_QCOM \
+              CONFIG_SCSI_UFSHCD \
+              CONFIG_REGULATOR \
+              CONFIG_SERIAL_MSM_GENI \
+              CONFIG_SERIAL_MSM_GENI_CONSOLE \
+              CONFIG_SERIAL_MSM_GENI_EARLY_CONSOLE \
+              CONFIG_MSM_GENI_SE \
+              CONFIG_ARCH_QCOM \
+              CONFIG_EFI\
+              CONFIG_REGULATOR_RPMH_VENDOR \
+              CONFIG_QCOM_COMMAND_DB \
+              CONFIG_DRM_MSM
+          do
+            grep -E "^${cfg}=" out/.config || echo "WARN: ${cfg} not set!"
+          done
+          # 增量编译
+          make O=out -j$(nproc) LLVM=1 CC="ccache clang-14" CXX="ccache clang++-14" KCFLAGS="-Wno-align-mismatch -Wno-error -Wno-void-pointer-to-int-cast -Wno-unused-const-variable -Wno-section -Wno-misleading-indentation" Image 2>&1 | tee build.log
+          echo "=== DTB 产物 ==="
+          find out/arch/arm64/boot/dts -name '*.dtb' -exec ls -la {} \; 2>/dev/null || echo "No DTB found"
+          # ====== 新增: 验证 earlycon/console 编译产物 ======
+          echo "=== 检查 Image 头部 (必须不是 MZ) ==="
+          xxd -l 16 out/arch/arm64/boot/Image
+          echo "=== 检查 .o 文件是否生成 ==="
+          find out/drivers/tty/serial -name 'msm_geni_serial*.o' -print
+          echo "=== 检查 Image 中是否有 earlycon 字符串 ==="
+          strings out/arch/arm64/boot/Image | grep -i 'msm_geni' || echo "WARN: msm_geni not found in Image!"
+          echo "=== 检查 Image 中是否有 earlycon 注册函数 ==="
+          strings out/arch/arm64/boot/Image | grep -i 'geni_serial_earlycon' || echo "WARN: geni_serial_earlycon not found!"
+      - name: "Verify B1 serial config and symbols"
+        if: always()
+        run: |
+          cd kernel54
+          echo "===== 验证最终 .config ====="
+          grep -E '^(CONFIG_ARCH_QCOM|CONFIG_MSM_GENI_SE|CONFIG_SERIAL_CORE|CONFIG_SERIAL_CORE_CONSOLE|CONFIG_SERIAL_EARLYCON|CONFIG_SERIAL_MSM_GENI|CONFIG_SERIAL_MSM_GENI_CONSOLE|CONFIG_SERIAL_MSM_GENI_EARLY_CONSOLE)=' out/.config || echo "FATAL: config entries missing!"
+          echo "===== 验证内核符号 ====="
+          nm -an out/vmlinux | grep -E 'msm_geni_serial_earlycon_setup|msm_geni_serial_console_write' || echo "FATAL: earlycon symbol missing in vmlinux!"
+      - name: "Verify P27-F1 probe in vmlinux disassembly"
+        if: always()
+        run: |
+          cd kernel54
+          echo "===== source check ====="
+          grep -nE 'P1[0-9]|P2[0-7]-[AB]|p20b_count|level == 3' drivers/of/platform.c && echo "ERROR: old probe found!" || echo "CLEAN: drivers/of/platform.c has only P27-F1"
+          echo "===== cmp with #100 (0x64) in of_platform_bus_create ====="
+          llvm-objdump-14 -d out/vmlinux 2>/dev/null | awk '/<of_platform_bus_create/{p=1} p && /^$/{exit} p' | grep -E 'cmp\s+w[0-9]+, #0x14c|$' | head -5 || true
+          echo "===== yield loop must exist (1 occurrence in Image) ====="
+          python3 - << 'PYEOF3'
+          data = open('out/arch/arm64/boot/Image','rb').read()
+          pat = bytes([0x3f,0x20,0x03,0xd5,0xff,0xff,0xff,0x17])
+          i = data.find(pat)
+          print("probe loop at Image offset:", hex(i) if i>=0 else "NOT FOUND")
+          print("occurrences:", data.count(pat))
+          PYEOF3
+      - name: Show errors
+        if: always()
+        run: |
+          cd kernel54
+          if [ -f build.log ]; then
+            grep -niE 'error:|fatal error:|undefined reference|undefined symbol|No rule|ld\.lld:|clang: error:' build.log | tail -50
+          fi
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cas-kernel-build-log-v1pp
+          path: kernel54/build.log
+          if-no-files-found: warn
+      - name: Upload Image
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Image_cas_v1pp
+          path: kernel54/out/arch/arm64/boot/Image
+      - name: Upload DTB
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DTB_cas_v1pp
+          path: kernel54/out/arch/arm64/boot/dts/qcom/*.dtb
+      # ===== V1PP: 构建配置与符号证据（交付要求） =====
+      - name: "V1PP: dump .config (QCPE / HWKM / QTI crypto)"
+        if: always()
+        run: |
+          cd kernel54
+          echo "===== V1PP CONFIG EVIDENCE ====="
+          if [ -f out/.config ]; then
+            echo "--- 关键配置项（完整行）---"
+            for c in CONFIG_QCOM_SCM_QCPE CONFIG_QTI_HW_KEY_MANAGER CONFIG_QTI_CRYPTO_TZ CONFIG_QTI_CRYPTO_COMMON CONFIG_QTI_CRYPTO_FDE CONFIG_SCSI_UFS_CRYPTO_QTI CONFIG_SCSI_UFSHCD_QTI CONFIG_SCSI_UFS_QCOM CONFIG_QCOM_SCM; do
+              grep -E "^${c}=" out/.config || echo "${c} NOT SET"
+            done
+            echo "--- QCPE 判定 ---"
+            if grep -qE '^CONFIG_QCOM_SCM_QCPE=y' out/.config; then
+              echo "QCPE=y  => P-f 不适用（走 QCPE 分支，无 SMCCC 直接观测）"
+            elif grep -qE '^CONFIG_QCOM_SCM_QCPE=m' out/.config; then
+              echo "QCPE=m  => 需确认模块是否加载"
+            else
+              echo "QCPE not set (n) => P-f 适用（SMCCC 直接路径）"
+            fi
+            echo "--- HWKM 判定 ---"
+            if grep -qE '^CONFIG_QTI_HW_KEY_MANAGER=y' out/.config; then
+              echo "HWKM=y => 存在 HWKM 平台层，需重审 TZ/HWKM 二选一"
+            else
+              echo "HWKM not y => TZ 平台层（crypto-qti-tz.o）"
+            fi
+          else
+            echo "ERROR: out/.config missing"
+          fi
+      - name: "V1PP: upload build inputs (.config / System.map / modules.*)"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v1pp_build_evidence
+          path: |
+            kernel54/out/.config
+            kernel54/out/System.map
+            kernel54/out/modules.builtin
+            kernel54/out/modules.builtin.modinfo
+            kernel54/out/modules.dep
+            kernel54/out/modules.order
+            kernel54/build.log
+          if-no-files-found: warn
+      - name: "V1PP: write build metadata"
+        if: always()
+        run: |
+          cd kernel54
+          {
+            echo "run_id=${{ github.run_id }}"
+            echo "run_number=${{ github.run_number }}"
+            echo "run_attempt=${{ github.run_attempt }}"
+            echo "sha=${{ github.sha }}"
+            echo "ref=${{ github.ref }}"
+            echo "workflow=${{ github.workflow }}"
+            echo "started_at_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "kernel_src_repo=rofikkerneldev/qgki_kona_5.4"
+            echo "kernel_src_branch=5.4"
+            echo "kernel_src_head=$(git -C . rev-parse HEAD 2>/dev/null || echo NA)"
+            echo "kernel_src_makefile_ver=$(grep -E '^(VERSION|PATCHLEVEL|SUBLEVEL) =' Makefile | tr '\n' ' ')"
+            echo "--- image sha256 ---"
+            [ -f out/arch/arm64/boot/Image ] && sha256sum out/arch/arm64/boot/Image || echo "Image missing"
+            echo "--- patched src sha256 (must match frozen) ---"
+            sha256sum drivers/soc/qcom/crypto-qti-common.c drivers/scsi/ufs/ufshcd-crypto-qti.c drivers/soc/qcom/crypto-qti-tz.c drivers/firmware/qcom_scm-smc.c 2>/dev/null || true
+            echo "--- probe counts ---"
+            for f in drivers/soc/qcom/crypto-qti-common.c drivers/scsi/ufs/ufshcd-crypto-qti.c drivers/soc/qcom/crypto-qti-tz.c drivers/firmware/qcom_scm-smc.c; do
+              echo "$f = $(grep -c 'V1PP-' "$f" 2>/dev/null || echo 0)"
+            done
+            echo "--- Image probe strings ---"
+            strings out/arch/arm64/boot/Image 2>/dev/null | grep -o 'V1PP-[A-Za-z0-9]*' | sort | uniq -c || echo "no V1PP strings in Image"
+          } > /tmp/v1pp_meta.txt
+          cat /tmp/v1pp_meta.txt
+      - name: "V1PP: upload metadata"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v1pp_meta
+          path: /tmp/v1pp_meta.txt
+          if-no-files-found: warn
+      # ===== 保存编译输出缓存 (仅成功时) =====
+      - name: Ccache stats + save ccache (cross-run)
+        if: always()
+        run: |
+          export CCACHE_DIR=$HOME/.cache/ccache
+          echo "===== ccache -s ====="
+          ccache -s || true
+      - name: Save ccache cache (cross-run)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: kernel-ccache-clang14-v1-${{ github.run_id }}
+      - name: Save build output cache
+        if: success()
+        uses: actions/cache/save@v4
+        with:
+          path: kernel54/out
+          key: ${{ steps.out-cache.outputs.cache-primary-key }}
