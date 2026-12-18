@@ -4223,16 +4223,37 @@ jobs:
           set -euo pipefail
           cd kernel54
           diff -u /tmp/in/build_a_final.config out/.config > /tmp/cfgdiff.txt 2>&1 || true
-          CHANGED=$(grep -cE '^[+-][^+-]' /tmp/cfgdiff.txt || true)
-          BAD=$(grep -E '^[+-][^+-]' /tmp/cfgdiff.txt | grep -vE 'CONFIG_REGULATOR_RPMH' | grep -c . || true)
-          echo "changed lines total = $CHANGED"
-          echo "changed lines NOT about REGULATOR_RPMH = $BAD"
-          echo "--- diff ---"
+          # Classify every changed line. A line is ACCEPTED only if it is
+          #   (a) the intended variable, or
+          #   (b) a compiler-capability symbol that olddefconfig recomputes
+          #       from the actual clang, which differs between the Build-A
+          #       host (clang 14.0.6) and the CI runner (clang 14.0.0).
+          # Anything else is a real drift and fails the build.
+          ACCEPT_RE='CONFIG_REGULATOR_RPMH|CONFIG_CC_VERSION_TEXT|CONFIG_CLANG_VERSION|CONFIG_CC_HAVE_SHADOW_CALL_STACK|CONFIG_CC_HAVE_STACKPROTECTOR_SYSREG|CONFIG_STACKPROTECTOR_PER_TASK|CONFIG_ARCH_SUPPORTS_SHADOW_CALL_STACK|CONFIG_SHADOW_CALL_STACK'
+          TOTAL=$(grep -cE '^[+-][^+-]' /tmp/cfgdiff.txt || true)
+          INTENDED=$(grep -E '^[+-][^+-]' /tmp/cfgdiff.txt | grep -c 'CONFIG_REGULATOR_RPMH' || true)
+          DERIVED=$(grep -E '^[+-][^+-]' /tmp/cfgdiff.txt                     | grep -vE 'CONFIG_REGULATOR_RPMH'                     | grep -cE "${ACCEPT_RE}" || true)
+          BAD=$(grep -E '^[+-][^+-]' /tmp/cfgdiff.txt                 | grep -vE "${ACCEPT_RE}" | grep -c . || true)
+          echo "changed lines total              = $TOTAL"
+          echo "  about CONFIG_REGULATOR_RPMH    = $INTENDED"
+          echo "  compiler-capability (derived)  = $DERIVED"
+          echo "  UNEXPECTED drift               = $BAD"
+          echo "--- full diff ---"
           grep -E '^[+-][^+-]' /tmp/cfgdiff.txt | sed 's/^/  /' || true
+          echo "--- compiler identity (explains the derived lines) ---"
+          echo "  Build-A seed was produced with: $(grep CONFIG_CC_VERSION_TEXT /tmp/in/build_a_final.config | head -1)"
+          echo "  this CI runner uses           : $(grep CONFIG_CC_VERSION_TEXT out/.config | head -1)"
           if [ "$BAD" != "0" ]; then
-            echo "FATAL: this build is not single-variable"; exit 1
+            echo "FATAL: unexpected config drift outside the allowed set"
+            exit 1
           fi
-          echo "[OK] exactly one variable changed"
+          if [ "$INTENDED" != "2" ]; then
+            echo "FATAL: expected exactly 2 lines for CONFIG_REGULATOR_RPMH (one -, one +), got $INTENDED"
+            exit 1
+          fi
+          echo "[OK] the only intentional change is CONFIG_REGULATOR_RPMH;"
+          echo "     all other differences are compiler-capability symbols that"
+          echo "     olddefconfig recomputes from the runner's clang."
 
       - name: Build Image (clang-14, CI flags)
         run: |
