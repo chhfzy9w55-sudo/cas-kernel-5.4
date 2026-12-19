@@ -260,6 +260,32 @@ jobs:
             python3 -c "import io; p='drivers/kernelsu/selinux/rules.c'; s=io.open(p,encoding='utf-8').read(); a='\tstruct selinux_policy *policy = rcu_dereference(selinux_state.policy);\n\tdb = &policy->policydb;\n\treturn db;\n'; b='\treturn &selinux_state.ss->policydb;\n'; assert a in s, 'get_policydb body not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ rules.c get_policydb() rewritten for 4.19')"
           fi
           sed -n '18,26p' drivers/kernelsu/selinux/rules.c
+          # ===== R13: 三处链接错误修复 (vmlinux undefined reference) =====
+          # (1) sucompat.c:183 selinux_inode() 在 4.19 不存在。
+          #     4.19 等价物: objsec.h 的 inode_security_struct 挂在 inode->i_security
+          #     (fs.h:610, CONFIG_SECURITY 下), 见 hooks.c inode_security_novalidate。
+          if grep -q 'selinux_inode(inode)' drivers/kernelsu/sucompat.c; then
+            python3 -c "import io; p='drivers/kernelsu/sucompat.c'; s=io.open(p,encoding='utf-8').read(); a='struct inode_security_struct *sec = selinux_inode(inode);'; b='struct inode_security_struct *sec = (struct inode_security_struct *)inode->i_security;'; assert a in s, 'selinux_inode call not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ sucompat.c selinux_inode -> i_security cast')"
+          fi
+          # (2) core_hook.c:450 path_umount() 在 4.19 不存在。
+          #     4.19 等价物: fs/namespace.c do_umount(real_mount(mnt), flags) (static)。
+          #     KSU 侧自带内联实现, 需内核侧导出 do_umount 符号。
+          if grep -q '^EXPORT_SYMBOL_GPL(do_umount);' fs/namespace.c 2>/dev/null; then
+            echo "  - fs/namespace.c do_umount already exported"
+          else
+            python3 -c "import io; p='fs/namespace.c'; s=io.open(p,encoding='utf-8').read(); a='\treturn retval;\n}\n/*\n * __detach_mounts'; b='\treturn retval;\n}\nEXPORT_SYMBOL_GPL(do_umount); /* KSU 4.19 compat */\n/*\n * __detach_mounts'; assert a in s, 'do_umount tail not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ fs/namespace.c: EXPORT_SYMBOL_GPL(do_umount) added')"
+            if grep -q 'EXPORT_SYMBOL_GPL(do_umount)' fs/namespace.c; then echo "  - export verified"; else echo "ERROR: do_umount export failed"; exit 1; fi
+          fi
+          if grep -q 'path_umount(path, flags)' drivers/kernelsu/core_hook.c; then
+            sed -i "s|^static void ksu_umount_mnt(struct path \*path, int flags)$|extern int do_umount(struct mount *mnt, int flags); \nextern struct mount *real_mount(struct vfsmount *mnt); \nstatic void ksu_umount_mnt(struct path *path, int flags)|" drivers/kernelsu/core_hook.c
+            sed -i "s|^int err = path_umount(path, flags);$|\tint err = do_umount(real_mount(path->mnt), flags); /* 4.19: path_umount absent */\n" drivers/kernelsu/core_hook.c
+          fi
+          # (3) kernel_compat.c:87 strncpy_from_user_nofault() 在 4.19 不存在 (5.7+ 才有)。
+          #     调用点均在 kprobe handler 读取用户态路径串; 4.19 等价物 strncpy_from_user。
+          if grep -q 'return strncpy_from_user_nofault(dst, unsafe_addr, count);' drivers/kernelsu/kernel_compat.c; then
+            sed -i 's|return strncpy_from_user_nofault(dst, unsafe_addr, count);|return strncpy_from_user(dst, unsafe_addr, count); /* 4.19: nofault variant absent */|' drivers/kernelsu/kernel_compat.c
+          fi
+          grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
 
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
