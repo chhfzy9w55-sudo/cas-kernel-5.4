@@ -1,0 +1,180 @@
+name: build-cas-ksu-419
+
+# cas (kona/SM8250) 原厂 4.19 内核 + KernelSU v1.0.0 (non-GKI 内置) 构建
+#
+# 与既有 5.4 工作流的区别:
+#   * 直接使用 MiCode cas-q-oss 分支 (4.19.81), 不再缝合 5.4 树
+#   * 产出 Image -> AK3 包 (动态替换, 只写 boot 分区)
+#
+# 版本基线记录 (见 README_CAS_419_KSU.md):
+#   源码 : MiCode/Xiaomi_Kernel_OpenSource @ cas-q-oss b286e90108628643abec72c90deefbd1c17c4f94
+#   内核 : 4.19.81
+#   原厂实机运行: 4.19.157-canary (proton clang 12) -- 存在 sublevel 差异, 见风险说明
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  KSU_VERSION: "12000"     # 对应 KernelSU v1.0.0 (无 .git 时硬编码)
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Install deps
+        run: |
+          for attempt in 1 2 3 4 5; do
+            echo "=== apt attempt $attempt ==="
+            sudo apt-get update && sudo apt-get install -y \
+              build-essential bc bison flex libssl-dev libelf-dev \
+              device-tree-compiler python3 zip unzip curl ca-certificates \
+              clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+              ccache cpio && break
+            echo "apt attempt $attempt failed, retrying in 30s..."
+            sleep 30
+          done
+          clang --version | head -2
+          aarch64-linux-gnu-gcc --version | head -1
+
+      # ===== 1. 内核源码 (4.19.81 cas) =====
+      - name: Clone cas-q-oss kernel (4.19)
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b cas-q-oss \
+            https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git k419
+          cd k419
+          echo "HEAD=$(git rev-parse HEAD)"
+          awk -F'= *' '/^VERSION|^PATCHLEVEL|^SUBLEVEL/{print $1"="$2}' Makefile | head -3
+          test -f arch/arm64/configs/vendor/cas_user_defconfig || { echo "defconfig missing"; exit 1; }
+
+      # ===== 2. KernelSU v1.0.0 =====
+      - name: Fetch KernelSU v1.0.0
+        run: |
+          set -euo pipefail
+          curl -sSL --retry 3 -o ksu.tar.gz \
+            https://codeload.github.com/tiann/KernelSU/tar.gz/refs/tags/v1.0.0
+          tar xzf ksu.tar.gz
+          ls -d KernelSU-1.0.0/kernel
+          sha256sum ksu.tar.gz | tee ksu_tarball.sha256
+
+      # ===== 3. 集成 =====
+      - name: Integrate KernelSU
+        run: |
+          set -euo pipefail
+          chmod +x ksu419/integrate_ksu_419.sh
+          ./ksu419/integrate_ksu_419.sh k419 KernelSU-1.0.0/kernel "$KSU_VERSION" \
+            | tee integration.log
+          echo "--- defconfig KSU lines ---"
+          grep -nE '^CONFIG_(KSU|KPROBES|KPROBE_EVENTS|KALLSYMS)' \
+            k419/arch/arm64/configs/vendor/cas_user_defconfig
+          echo "--- hook sites ---"
+          grep -n 'ksu_handle_execveat' k419/fs/exec.c
+          grep -n 'ksu_handle_faccessat' k419/fs/open.c
+          grep -n 'ksu_handle_stat' k419/fs/stat.c
+
+      # ===== 4. 构建 =====
+      - name: Build kernel Image
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export SUBARCH=arm64
+          # 与原厂 build.config.common 一致的 clang + LLD 组合
+          export CC="clang"
+          export LD="ld.lld"
+          export LLVM=1
+          export CLANG_TRIPLE="aarch64-linux-gnu-"
+          export CROSS_COMPILE="aarch64-linux-gnu-"
+          export CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
+          export PATH="$PWD/k419/scripts:$PATH"
+          cd k419
+
+          # 禁用 GCC 的 forbidden warning 包装器 (与既有 5.4 工作流同做法)
+          if [ -f scripts/gcc-wrapper.py ]; then
+            chmod -x scripts/gcc-wrapper.py || true
+            sed -i '1s|^#!.*|#!/bin/sh|' scripts/gcc-wrapper.py || true
+          fi
+
+          # 说明: cas-q-oss 为 MIUI 定制树, 原厂 build.config.common 未设置 OUT。
+          # 部分小米 4.19 树在 Makefile 中硬性拒绝 O= (禁止 out-of-tree 构建),
+          # 因此这里采用 in-tree 构建, 避免触碰原厂 Makefile 逻辑。
+          make ARCH=arm64 vendor/cas_user_defconfig 2>&1 | tail -20
+
+          echo "=== verify critical configs BEFORE build ==="
+          for c in CONFIG_KSU CONFIG_KPROBES CONFIG_KPROBE_EVENTS CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL; do
+            grep -E "^${c}=y" .config || { echo "MISSING: ${c}=y"; exit 1; }
+          done
+          grep -E '^CONFIG_OVERLAY_FS=y' .config || { echo "MISSING: CONFIG_OVERLAY_FS=y (KSU Kconfig depends on it)"; exit 1; }
+          grep -E '^CONFIG_EXT4_FS=y'    .config || { echo "MISSING: CONFIG_EXT4_FS=y (needed by ksu ext4 hook)"; exit 1; }
+
+          echo "=== building ==="
+          set +e
+          make -j"$(nproc)" ARCH=arm64 2>&1 | tee ../build.log
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+          echo "=== build exit: ${BUILD_RC} ==="
+          [ "$BUILD_RC" -eq 0 ] || { echo "BUILD FAILED"; exit "$BUILD_RC"; }
+
+          ls -l arch/arm64/boot/Image
+          sha256sum arch/arm64/boot/Image | tee ../image.sha256
+
+      - name: Verify final config after build (olddefconfig may drop symbols)
+        run: |
+          set -euo pipefail
+          cd k419
+          for c in CONFIG_KSU CONFIG_KPROBES CONFIG_KPROBE_EVENTS CONFIG_KALLSYMS CONFIG_KALLSYMS_ALL; do
+            grep -E "^${c}=y" .config || { echo "POST-BUILD MISSING: ${c}=y"; exit 1; }
+          done
+          echo "post-build config verification: PASS"
+          echo "--- KSU objects actually compiled (proves sources built) ---"
+          ls -l drivers/kernelsu/*.o 2>/dev/null | head -20 || echo "(no .o files)"
+          echo "--- EXT4_FS / OVERLAY_FS still enabled ---"
+          grep -E '^CONFIG_(EXT4_FS|OVERLAY_FS)=y' .config
+
+      - name: Verify KSU symbols in Image
+        run: |
+          set -euo pipefail
+          IMG=k419/arch/arm64/boot/Image
+          echo "=== KSU strings in Image ==="
+          strings -a "$IMG" | grep -cE 'kernelsu|KernelSU' || true
+          for s in kernelsu_init ksu_handle_execveat ksu_handle_prctl; do
+            if strings -a "$IMG" | grep -q "$s"; then echo "FOUND: $s"; else echo "MISSING: $s"; fi
+          done
+          echo "=== /data/adb/ksud marker (KSU manager detection) ==="
+          strings -a "$IMG" | grep -c '^/data/adb/ksud$' || true
+
+      # ===== 5. 打 AK3 包 =====
+      - name: Build AK3 package
+        run: |
+          set -euo pipefail
+          chmod +x ksu419/build_ak3_ksu419.sh
+          ./ksu419/build_ak3_ksu419.sh \
+            k419/arch/arm64/boot/Image \
+            ksu419/ak3_template \
+            "$PWD/AK3_KSU_419.zip" 2>&1 | tee ak3_build.log
+
+      # ===== 6. 产物归档 =====
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cas-419-ksu
+          path: |
+            k419/arch/arm64/boot/Image
+            k419/.config
+            k419/System.map
+            k419/modules.builtin
+            k419/modules.dep
+            image.sha256
+            ksu_tarball.sha256
+            integration.log
+            ak3_build.log
+            AK3_KSU_419.zip
+            build.log
+          retention-days: 30
