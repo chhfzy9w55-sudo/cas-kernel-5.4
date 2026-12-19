@@ -243,6 +243,21 @@ jobs:
             fi
           fi
 
+          # rules.c: 4.19 的 selinux_state 无 .policy 成员 (该成员由 5.x 引入
+          # struct selinux_policy 时才出现)。4.19 直接内嵌:
+          #   security.h:98   struct selinux_state { ...; struct selinux_ss *ss; }
+          #   services.h:26   struct selinux_ss  { struct policydb policydb; ... }   <-- 值, 非指针
+          # 内核自身取法 (services.c:250/734/778): &state->ss->policydb
+          # KSU 原写法: rcu_dereference(selinux_state.policy) -> &policy->policydb
+          # 仅需改 get_policydb() 一处; reset_avc_cache() 的
+          #   selinux_state.avc / selinux_status_update_policyload(&selinux_state,0)
+          # 在 4.19 均存在 (security.h:378), 无需改动。
+          if grep -q 'rcu_dereference(selinux_state.policy)' drivers/kernelsu/selinux/rules.c; then
+            sed -i 's|^\tstruct policydb \*db;$|\t/* 4.19: ss embeds policydb */|' drivers/kernelsu/selinux/rules.c
+            python3 -c "import io; p='drivers/kernelsu/selinux/rules.c'; s=io.open(p,encoding='utf-8').read(); a='\tstruct selinux_policy *policy = rcu_dereference(selinux_state.policy);\n\tdb = &policy->policydb;\n\treturn db;\n'; b='\treturn &selinux_state.ss->policydb;\n'; assert a in s, 'get_policydb body not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ rules.c get_policydb() rewritten for 4.19')"
+          fi
+          sed -n '18,26p' drivers/kernelsu/selinux/rules.c
+
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
           # gcc>=10 (默认 -fno-common) 冲突, 报:
