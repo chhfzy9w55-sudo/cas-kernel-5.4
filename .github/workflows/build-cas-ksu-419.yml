@@ -103,13 +103,7 @@ jobs:
           #   3) 因此改 shebang / 换 shell 脚本都会继续被 python3 解析 -> SyntaxError
           # 唯一正确做法: 用合法 Python3 代码做纯透传。
           if [ -f scripts/gcc-wrapper.py ]; then
-            cat > scripts/gcc-wrapper.py <<'PYWRAP'
-import os
-import subprocess
-import sys
-# pass-through: argv[1] is the real compiler, rest are its arguments
-sys.exit(subprocess.call(sys.argv[1:]))
-PYWRAP
+            printf '%s\n' 'import subprocess, sys' 'sys.exit(subprocess.call(sys.argv[1:]))' > scripts/gcc-wrapper.py
             chmod +x scripts/gcc-wrapper.py
             echo "gcc-wrapper.py replaced with python3 pass-through:"
             cat scripts/gcc-wrapper.py
