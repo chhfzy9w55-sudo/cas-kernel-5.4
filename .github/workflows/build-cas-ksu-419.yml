@@ -170,6 +170,9 @@ jobs:
           # 而 cam_cci_dev.h 位于同级 cam_cci/ 目录下, 需补两条 include 路径。
           add_trace_incdir techpack/camera/drivers/cam_sensor_module/cam_sensor_io
           add_trace_incdir techpack/camera/drivers/cam_sensor_module/cam_cci
+          # cas_qcom: idtp9415.c:14 用 #include <idtp9415.h> (尖括号=系统搜索路径),
+          # 而 idtp9415.h 就在同目录。已用脚本扫描确认该目录仅此一处尖括号自包含。
+          add_trace_incdir drivers/power/supply/cas_qcom
           echo "trace include dirs:"
           grep -n 'srctree)' techpack/display/pll/Makefile drivers/hid/Makefile \
             techpack/camera/drivers/cam_sensor_module/cam_sensor_io/Makefile \
