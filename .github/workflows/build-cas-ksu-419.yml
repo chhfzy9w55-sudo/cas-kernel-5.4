@@ -121,6 +121,15 @@ jobs:
           echo "smp.c in_long_press decl:"
           grep -n 'in_long_press' arch/arm64/kernel/smp.c
 
+          # 修复原厂 strict-prototypes 缺陷
+          # arch/arm64/kernel/hwconf_manager.c:214 `static char *hw_item_dump()`
+          # 空参数表在现代 clang 下报 -Werror=strict-prototypes,
+          # 应为 (void)。该文件内仅此一处空参数表定义 (已 grep 全文件确认)。
+          if grep -q '^static char \*hw_item_dump()' arch/arm64/kernel/hwconf_manager.c; then
+            sed -i 's/^static char \*hw_item_dump()$/static char *hw_item_dump(void)/' arch/arm64/kernel/hwconf_manager.c
+          fi
+          grep -n 'hw_item_dump' arch/arm64/kernel/hwconf_manager.c
+
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
           # gcc>=10 (默认 -fno-common) 冲突, 报:
