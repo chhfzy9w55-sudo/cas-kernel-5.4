@@ -96,13 +96,22 @@ jobs:
           cd k419
 
           # 中和 GCC 的 forbidden warning 包装器
-          # 注意: 该文件是 Python 2 语法 (print "..." 无括号), 内核会用 python3 执行它,
-          # 只改 shebang 会留下 Python 2 正文 -> SyntaxError -> defconfig 生成失败。
-          # 正确做法是整体替换为纯透传脚本, 使 CC/LD 调用直接落地。
+          # 根因链条 (两次 CI 实证):
+          #   1) 原文件 shebang 是 python2, 正文是 Python2 语法 (print "..." 无括号)
+          #   2) 内核 Makefile:405 定义 CC = $(PYTHON) $(srctree)/scripts/gcc-wrapper.py $(REAL_CC)
+          #      -> 是 "python gcc-wrapper.py <cc> args..." 形式, shebang 根本不生效
+          #   3) 因此改 shebang / 换 shell 脚本都会继续被 python3 解析 -> SyntaxError
+          # 唯一正确做法: 用合法 Python3 代码做纯透传。
           if [ -f scripts/gcc-wrapper.py ]; then
-            printf '#!/bin/sh\nexec "$@"\n' > scripts/gcc-wrapper.py
+            cat > scripts/gcc-wrapper.py <<'PYWRAP'
+import os
+import subprocess
+import sys
+# pass-through: argv[1] is the real compiler, rest are its arguments
+sys.exit(subprocess.call(sys.argv[1:]))
+PYWRAP
             chmod +x scripts/gcc-wrapper.py
-            echo "gcc-wrapper.py replaced with pass-through:"
+            echo "gcc-wrapper.py replaced with python3 pass-through:"
             cat scripts/gcc-wrapper.py
           fi
 
