@@ -95,10 +95,15 @@ jobs:
           export PATH="$PWD/k419/scripts:$PATH"
           cd k419
 
-          # 禁用 GCC 的 forbidden warning 包装器 (与既有 5.4 工作流同做法)
+          # 中和 GCC 的 forbidden warning 包装器
+          # 注意: 该文件是 Python 2 语法 (print "..." 无括号), 内核会用 python3 执行它,
+          # 只改 shebang 会留下 Python 2 正文 -> SyntaxError -> defconfig 生成失败。
+          # 正确做法是整体替换为纯透传脚本, 使 CC/LD 调用直接落地。
           if [ -f scripts/gcc-wrapper.py ]; then
-            chmod -x scripts/gcc-wrapper.py || true
-            sed -i '1s|^#!.*|#!/bin/sh|' scripts/gcc-wrapper.py || true
+            printf '#!/bin/sh\nexec "$@"\n' > scripts/gcc-wrapper.py
+            chmod +x scripts/gcc-wrapper.py
+            echo "gcc-wrapper.py replaced with pass-through:"
+            cat scripts/gcc-wrapper.py
           fi
 
           # 说明: cas-q-oss 为 MIUI 定制树, 原厂 build.config.common 未设置 OUT。
