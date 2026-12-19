@@ -185,6 +185,19 @@ jobs:
           fi
           grep -c 'MODULE_IMPORT_NS' drivers/kernelsu/ksu.c 2>/dev/null || true
 
+          # 4.19 的 security/selinux/include/objsec.h:43 已自带 current_sid()。
+          # KSU 的 kernel/selinux/selinux.c:79 在
+          #   #if LINUX_VERSION_CODE < KERNEL_VERSION(5,10,0) && !defined(KSU_COMPAT_HAS_CURRENT_SID)
+          # 条件下会再定义一份 -> redefinition of 'current_sid'。
+          # 该宏在 KSU 源码中仅此一处引用, 故在 4.19 上定义它即可复用内核自带实现。
+          if ! grep -q 'KSU_COMPAT_HAS_CURRENT_SID' drivers/kernelsu/selinux/selinux.c 2>/dev/null; then
+            echo "WARN: selinux.c guard not found"
+          fi
+          sed -i '1i #ifndef KSU_COMPAT_HAS_CURRENT_SID\n#define KSU_COMPAT_HAS_CURRENT_SID 1\n#endif' \
+            drivers/kernelsu/selinux/selinux.c
+          echo "selinux.c head after patch:"
+          head -5 drivers/kernelsu/selinux/selinux.c
+
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
           # gcc>=10 (默认 -fno-common) 冲突, 报:
