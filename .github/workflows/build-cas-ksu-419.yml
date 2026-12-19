@@ -198,6 +198,51 @@ jobs:
           echo "selinux.c head after patch:"
           head -5 drivers/kernelsu/selinux/selinux.c
 
+          # sepolicy.c: 4.19 与 5.x 的 SELinux 内部结构差异是结构性的, 无法小改适配。
+          #   4.19 policydb.h:  type_val_to_struct_array 是 struct flex_array *
+          #                     (另无 compat_filename_trans_count / filename_trans_datum.stypes)
+          #   5.x  policydb.h :  type_val_to_struct 是 struct type_datum **, 且 flex_array 已废弃
+          # 编译报错 17 处 incompatible-pointer-types / 无该成员。
+          # 影响面: sepolicy.c 仅对外提供 ksu_* 规则改写函数, 供 rules.c 的
+          #   handle_sepolicy() 调用 (core_hook.c:313 走 CMD_SET_SEPOLICY 时使用)。
+          # 决策: 4.19 上把 sepolicy.c 置为空实现 (全部 ksu_* 返回 false),
+          #   保留 rules.c / handle_sepolicy 以维持链接完整性。
+          # 代价: CMD_SET_SEPOLICY 动态策略注入在 4.19 上不可用;
+          #   KSU 核心 (root 授权 / su / 模块挂载 / safemode) 不受影响。
+          if [ -f drivers/kernelsu/selinux/sepolicy.c ]; then
+            printf '%s\n' \
+              '#include <linux/types.h>' \
+              '#include "sepolicy.h"' \
+              '/* 4.19: policydb 内部结构 (flex_array) 与 5.x 不兼容, 规则改写功能置空。' \
+              ' * 见 CI 工作流注释; 不影响 KSU 核心 root/模块功能。 */' \
+              'bool ksu_type(struct policydb *db, const char *name, const char *attr) { return false; }' \
+              'bool ksu_attribute(struct policydb *db, const char *name) { return false; }' \
+              'bool ksu_permissive(struct policydb *db, const char *type) { return false; }' \
+              'bool ksu_enforce(struct policydb *db, const char *type) { return false; }' \
+              'bool ksu_typeattribute(struct policydb *db, const char *type, const char *attr) { return false; }' \
+              'bool ksu_exists(struct policydb *db, const char *type) { return false; }' \
+              'bool ksu_allow(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *perm) { return false; }' \
+              'bool ksu_deny(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *perm) { return false; }' \
+              'bool ksu_auditallow(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *perm) { return false; }' \
+              'bool ksu_dontaudit(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *perm) { return false; }' \
+              'bool ksu_allowxperm(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *range) { return false; }' \
+              'bool ksu_auditallowxperm(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *range) { return false; }' \
+              'bool ksu_dontauditxperm(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *range) { return false; }' \
+              'bool ksu_type_transition(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *def, const char *obj) { return false; }' \
+              'bool ksu_type_change(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *def) { return false; }' \
+              'bool ksu_type_member(struct policydb *db, const char *src, const char *tgt, const char *cls, const char *def) { return false; }' \
+              'bool ksu_genfscon(struct policydb *db, const char *fs_name, const char *path, const char *ctx) { return false; }' \
+              > drivers/kernelsu/selinux/sepolicy.c
+            echo "  ~ sepolicy.c replaced with 4.19 stub (all ksu_* return false)"
+            grep -c 'return false' drivers/kernelsu/selinux/sepolicy.c
+            # 桩函数参数未使用; 内核默认 -Wall 不含 -Wunused-parameter,
+            # 但显式关掉以防上层追加 -Wextra。
+            if ! grep -q 'Wno-unused-parameter' drivers/kernelsu/selinux/Makefile; then
+              echo 'ccflags-y += -Wno-unused-parameter' >> drivers/kernelsu/selinux/Makefile
+              echo "  + -Wno-unused-parameter added to kernelsu/selinux/Makefile"
+            fi
+          fi
+
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
           # gcc>=10 (默认 -fno-common) 冲突, 报:
