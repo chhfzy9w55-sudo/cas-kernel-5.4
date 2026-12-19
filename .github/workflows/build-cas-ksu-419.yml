@@ -109,6 +109,18 @@ jobs:
             cat scripts/gcc-wrapper.py
           fi
 
+          # 修复原厂 implicit-int 缺陷
+          # arch/arm64/kernel/smp.c:834 写作 `extern in_long_press;` (缺类型),
+          # 原厂老 gcc 按 gnu89 隐式 int 能过, 现代 clang/gcc 报
+          #   error: type defaults to 'int' in declaration of 'in_long_press' [-Werror=implicit-int]
+          # 真实定义在 drivers/input/misc/qpnp-power-on.c:237 `int in_long_press;`
+          # -> 补全类型为 int。仅补声明类型, 不改变变量语义与赋值逻辑。
+          if grep -q '^extern in_long_press;' arch/arm64/kernel/smp.c; then
+            sed -i 's/^extern in_long_press;$/extern int in_long_press;/' arch/arm64/kernel/smp.c
+          fi
+          echo "smp.c in_long_press decl:"
+          grep -n 'in_long_press' arch/arm64/kernel/smp.c
+
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
           # gcc>=10 (默认 -fno-common) 冲突, 报:
