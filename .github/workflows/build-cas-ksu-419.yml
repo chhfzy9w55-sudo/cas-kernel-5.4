@@ -109,6 +109,14 @@ jobs:
             cat scripts/gcc-wrapper.py
           fi
 
+          # host 工具 scripts/dtc 修复
+          # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
+          # gcc>=10 (默认 -fno-common) 冲突, 报:
+          #   multiple definition of `yylloc'; dtc-parser.tab.o / dtc-lexer.lex.o
+          # 解法: 给 HOSTCFLAGS 追加 -fcommon 恢复旧式 common 符号语义。
+          # 这是 4.19 树在现代 CI 镜像上的已知必需修复, 不改任何内核逻辑。
+          make ARCH=arm64 HOSTCFLAGS="-fcommon" scripts/dtc/dtc 2>&1 | tail -5 || true
+
           # 说明: cas-q-oss 为 MIUI 定制树, 原厂 build.config.common 未设置 OUT。
           # 部分小米 4.19 树在 Makefile 中硬性拒绝 O= (禁止 out-of-tree 构建),
           # 因此这里采用 in-tree 构建, 避免触碰原厂 Makefile 逻辑。
@@ -123,7 +131,7 @@ jobs:
 
           echo "=== building ==="
           set +e
-          make -j"$(nproc)" ARCH=arm64 2>&1 | tee ../build.log
+          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" 2>&1 | tee ../build.log
           BUILD_RC=${PIPESTATUS[0]}
           set -e
           echo "=== build exit: ${BUILD_RC} ==="
