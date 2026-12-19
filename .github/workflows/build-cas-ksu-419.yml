@@ -166,8 +166,24 @@ jobs:
           }
           add_trace_incdir techpack/display/pll
           add_trace_incdir drivers/hid
+          # camera: cam_sensor_i2c.h 里 #include "cam_cci_dev.h" (相对同层目录),
+          # 而 cam_cci_dev.h 位于同级 cam_cci/ 目录下, 需补两条 include 路径。
+          add_trace_incdir techpack/camera/drivers/cam_sensor_module/cam_sensor_io
+          add_trace_incdir techpack/camera/drivers/cam_sensor_module/cam_cci
           echo "trace include dirs:"
-          grep -n 'srctree)' techpack/display/pll/Makefile drivers/hid/Makefile
+          grep -n 'srctree)' techpack/display/pll/Makefile drivers/hid/Makefile \
+            techpack/camera/drivers/cam_sensor_module/cam_sensor_io/Makefile \
+            techpack/camera/drivers/cam_sensor_module/cam_cci/Makefile 2>/dev/null || true
+
+          # 4.19 没有 MODULE_IMPORT_NS (5.4 才引入, 且仅对模块有意义)。
+          # KSU v1.0.0 的 ksu.c 末尾无条件使用该宏, 在 4.19 上报:
+          #   error: type defaults to 'int' in declaration of 'MODULE_IMPORT_NS'
+          # 内置编译 (CONFIG_KSU=y) 下符号命名空间无意义 -> 直接删除该行。
+          if grep -q '^MODULE_IMPORT_NS(' drivers/kernelsu/ksu.c 2>/dev/null; then
+            sed -i '/^MODULE_IMPORT_NS(/d' drivers/kernelsu/ksu.c
+            echo "  - MODULE_IMPORT_NS line removed from drivers/kernelsu/ksu.c (absent in 4.19)"
+          fi
+          grep -c 'MODULE_IMPORT_NS' drivers/kernelsu/ksu.c 2>/dev/null || true
 
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
