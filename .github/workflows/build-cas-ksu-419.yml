@@ -130,6 +130,45 @@ jobs:
           fi
           grep -n 'hw_item_dump' arch/arm64/kernel/hwconf_manager.c
 
+          # 修复 techpack/camera implicit-int
+          # techpack/camera/drivers/cam_req_mgr/cam_req_mgr_util.c:22 `static hdl_count = 0;`
+          # 缺类型 -> 现代 clang 报 -Werror=implicit-int。
+          # 该变量仅作计数/打印使用 (已 grep 全文件: 仅 `= 0` 与 `%d` 引用, 无位运算),
+          # 故类型定为 int。
+          if grep -q '^static hdl_count = 0;' techpack/camera/drivers/cam_req_mgr/cam_req_mgr_util.c; then
+            sed -i 's/^static hdl_count = 0;$/static int hdl_count = 0;/' \
+              techpack/camera/drivers/cam_req_mgr/cam_req_mgr_util.c
+          fi
+          grep -n 'hdl_count' techpack/camera/drivers/cam_req_mgr/cam_req_mgr_util.c | head -3
+
+          # 修复 TRACE_INCLUDE_PATH . 导致的 trace 头文件自包含失败
+          # 症状: define_trace.h 里 #include TRACE_INCLUDE(TRACE_INCLUDE_FILE) 展开为
+          #   "./pll_trace.h" / "./hid-trace.h", 而编译器 include 路径中没有该源目录,
+          # 报 fatal error: ./xxx.h: No such file or directory
+          # 标准解法: 在对应子目录 Makefile 里把自身目录加入 include 路径。
+          # 注意: 若 Makefile 已有 `ccflags-y := ...` 赋值行, 追加 `ccflags-y += ...`
+          # 会被 make 视为「追加到已定义变量」仍有效; 但若赋值行出现在追加行之后
+          # 则会被覆盖。因此这里统一改为: 在已有 ccflags-y 行尾追加 -I, 无该行才新增。
+          add_trace_incdir() {
+            mk="${1}/Makefile"
+            [ -f "$mk" ] || return 0
+            if grep -q "srctree)/${1}/" "$mk"; then
+              echo "  = include path already present: $1"
+              return 0
+            fi
+            if grep -q '^ccflags-y' "$mk"; then
+              sed -i -E '0,/^ccflags-y/s|^(ccflags-y[[:space:]]*[:+]?=[[:space:]]*.*)$|\1 -I$(srctree)/'"${1}"'/|' "$mk"
+              echo "  + include path appended to existing ccflags-y: $1"
+            else
+              printf 'ccflags-y += -I$(srctree)/%s/\n' "$1" >> "$mk"
+              echo "  + include path added: $1"
+            fi
+          }
+          add_trace_incdir techpack/display/pll
+          add_trace_incdir drivers/hid
+          echo "trace include dirs:"
+          grep -n 'srctree)' techpack/display/pll/Makefile drivers/hid/Makefile
+
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
           # gcc>=10 (默认 -fno-common) 冲突, 报:
