@@ -285,6 +285,16 @@ jobs:
           if grep -q 'return strncpy_from_user_nofault(dst, unsafe_addr, count);' drivers/kernelsu/kernel_compat.c; then
             sed -i 's|return strncpy_from_user_nofault(dst, unsafe_addr, count);|return strncpy_from_user(dst, unsafe_addr, count); /* 4.19: nofault variant absent */|' drivers/kernelsu/kernel_compat.c
           fi
+          # (4) R16: core_hook.c 需要 fs/mount.h 中 struct mount 的真实定义。
+          #     4.19 的 include/linux/mount.h 仅是不完整前向声明; 我们在
+          #     drivers/kernelsu/Makefile 追加 -I$(srctree)/fs, 使 <mount.h>
+          #     解析到 fs/mount.h (struct mount 完整定义 + real_mount inline)。
+          if grep -q "srctree)/fs" drivers/kernelsu/Makefile; then
+            echo "  - kernelsu Makefile include path already present"
+          else
+            printf "%s\n" "ccflags-y += -I$(srctree)/fs /* KSU 4.19: struct mount def */" >> drivers/kernelsu/Makefile
+            grep -n "srctree)/fs" drivers/kernelsu/Makefile
+          fi
           grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
 
           # host 工具 scripts/dtc 修复
