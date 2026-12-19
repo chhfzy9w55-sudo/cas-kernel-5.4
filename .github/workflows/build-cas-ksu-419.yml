@@ -277,8 +277,8 @@ jobs:
             if grep -q 'EXPORT_SYMBOL_GPL(do_umount)' fs/namespace.c; then echo "  - export verified"; else echo "ERROR: do_umount export failed"; exit 1; fi
           fi
           if grep -q 'path_umount(path, flags)' drivers/kernelsu/core_hook.c; then
-            sed -i "s|^static void ksu_umount_mnt(struct path \*path, int flags)$|extern int do_umount(struct mount *mnt, int flags); \nextern struct mount *real_mount(struct vfsmount *mnt); \nstatic void ksu_umount_mnt(struct path *path, int flags)|" drivers/kernelsu/core_hook.c
-            sed -i "s|^int err = path_umount(path, flags);$|\tint err = do_umount(real_mount(path->mnt), flags); /* 4.19: path_umount absent */\n" drivers/kernelsu/core_hook.c
+            python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='static void ksu_umount_mnt(struct path *path, int flags)'; b='extern int do_umount(struct mount *mnt, int flags); \nextern struct mount *real_mount(struct vfsmount *mnt); \nstatic void ksu_umount_mnt(struct path *path, int flags)'; assert a in s, 'ksu_umount_mnt anchor not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: do_umount/real_mount externs added')"
+            python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='int err = path_umount(path, flags);'; b='int err = do_umount(real_mount(path->mnt), flags); /* 4.19: path_umount absent */'; assert a in s, 'path_umount call not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: path_umount -> do_umount(real_mount(...))')"
           fi
           # (3) kernel_compat.c:87 strncpy_from_user_nofault() 在 4.19 不存在 (5.7+ 才有)。
           #     调用点均在 kprobe handler 读取用户态路径串; 4.19 等价物 strncpy_from_user。
