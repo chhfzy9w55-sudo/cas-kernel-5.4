@@ -289,7 +289,7 @@ jobs:
           #     4.19 的 include/linux/mount.h 只做前向声明; -I$(fs include path 对
           #     <linux/mount.h> 无效 (linux/ 前缀先命中 include/)。故用相对路径
           #     直接包含 fs/mount.h (含 struct mount 与 real_mount inline)。
-            python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='#include <linux/mount.h>'; b='#include <linux/mount.h>\n#include "../../fs/mount.h" /* 4.19: struct mount 完整定义 (linux/mount.h 仅前向声明) */'; assert a in s, 'linux/mount.h include not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: fs/mount.h included (struct mount def)')"
+            python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='#include <linux/mount.h>'; b='#include <linux/mount.h>'+chr(10)+'#include '+chr(34)+'../../fs/mount.h'+chr(34)+' /* 4.19: struct mount def */'; assert a in s, 'linux/mount.h include not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: fs/mount.h included (struct mount def)')"
           grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
 
           # host 工具 scripts/dtc 修复
