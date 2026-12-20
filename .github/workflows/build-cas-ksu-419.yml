@@ -128,7 +128,7 @@ jobs:
           export CCACHE_DIR="$HOME/.ccache"
           export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
           export CCACHE_NOHASHDIR=1
-          export CCACHE_DEPEND=0
+          export CCACHE_NODEPEND=true
           export CCACHE_MAXSIZE=5G
           export CCACHE_COMPRESS=1
           export CCACHE_COMPRESSLEVEL=6
