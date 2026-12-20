@@ -273,7 +273,7 @@ jobs:
           if grep -q '^EXPORT_SYMBOL_GPL(do_umount);' fs/namespace.c 2>/dev/null; then
             echo "  - fs/namespace.c do_umount already exported"
           else
-            python3 -c "import io; p='fs/namespace.c'; s=io.open(p,encoding='utf-8').read(); a='\treturn retval;\n}\n\n/*\n * __detach_mounts'; b='\treturn retval;\n}\nEXPORT_SYMBOL_GPL(do_umount); \n\n/*\n * __detach_mounts'; assert a in s, 'do_umount tail not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ fs/namespace.c: EXPORT_SYMBOL_GPL(do_umount) added')"
+            python3 -c "import io; p='fs/namespace.c'; s=io.open(p,encoding='utf-8').read(); a='\treturn retval;\n}\n\n/*\n * __detach_mounts'; b='\treturn retval;\n}\nEXPORT_SYMBOL_GPL(do_umount); \n\n/*\n * __detach_mounts'; assert a in s, 'do_umount tail not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1).replace('static int do_umount(struct mount *mnt, int flags)','int do_umount(struct mount *mnt, int flags)',1)); print('  ~ fs/namespace.c: EXPORT_SYMBOL_GPL(do_umount) added')"
             if grep -q 'EXPORT_SYMBOL_GPL(do_umount)' fs/namespace.c; then echo "  - export verified"; else echo "ERROR: do_umount export failed"; exit 1; fi
           fi
           if grep -q 'path_umount(path, flags)' drivers/kernelsu/core_hook.c; then
