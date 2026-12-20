@@ -300,11 +300,13 @@ jobs:
           #     直接包含 fs/mount.h (含 struct mount 与 real_mount inline)。
             python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='#include <linux/mount.h>'; b='#include <linux/mount.h>'+chr(10)+'#include '+chr(34)+'../../fs/mount.h'+chr(34)+' /* 4.19: struct mount def */'; assert a in s, 'linux/mount.h include not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: fs/mount.h included (struct mount def)')"
           grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
-          # (5) R27: drivers/vservices/session.c:1907 原厂遗留未使用变量
-          #     (vs_session_handle_message 内 transport 赋值后从未使用)
-          #     现代 clang 报 -Werror,-Wunused-but-set-variable。
-          #     最小修复: 删除该声明与赋值 (不改任何逻辑)。
-          python3 -c "import io; p='drivers/vservices/session.c'; s=io.open(p,encoding='utf-8').read(); a='\tstruct vs_transport *transport;\n'; b='\ttransport = session->transport;\n'; assert s.count(a)>=1, 'decl not found'; assert s.count(b)>=1, 'assign not found'; io.open(p,'w',encoding='utf-8').write(s.replace(a,'',1).replace(b,'',1)); print('  ~ vservices/session.c: unused transport removed')"
+          # (5) R28: drivers/vservices/session.c 原厂遗留未使用变量。
+          #     现代 clang 报 -Werror,-Wunused-but-set-variable (1905 行)。
+          #     注意: 文件内共 3 处同名声明 (310/439/1907), 只有 1907 那处
+          #     属于 vs_session_handle_message() 且赋值后未使用。
+          #     R27 曾用全局 replace 误删 310 行那处 (CI 报 334 行
+          #     use of undeclared identifier), 故改为函数体内精确定位删除。
+          python3 -c "import io,os; p='drivers/vservices/session.c'; s=io.open(p,encoding='utf-8').read(); SIG='int vs_session_handle_message(struct vs_session_device *session,'; fn=s.find(SIG); assert fn>0, 'fn not found'; end=s.find('EXPORT_SYMBOL_GPL(vs_session_handle_message);',fn); assert end>fn, 'fn end not found'; D='\tstruct vs_transport *transport;\n'; A='\ttransport = session->transport;\n'; b=s[fn:end]; assert b.count(D)>0 and b.count(A)>0, 'body decl/assign missing'; s=s[:fn]+b.replace(D,'',1).replace(A,'',1)+s[end:]; io.open(p,'w',encoding='utf-8').write(s); s2=io.open(p,encoding='utf-8').read(); f2=s2.find(SIG); e2=s2.find('EXPORT_SYMBOL_GPL(vs_session_handle_message);',f2); assert D not in s2[f2:e2], 'decl still in fn'; assert (s2[:f2]+s2[e2:]).count(D)==2, 'other decls damaged'; print('  ~ session.c: transport removed ONLY in vs_session_handle_message')"
 
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
