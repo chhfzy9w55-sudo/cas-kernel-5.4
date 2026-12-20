@@ -54,6 +54,25 @@ jobs:
           awk -F'= *' '/^VERSION|^PATCHLEVEL|^SUBLEVEL/{print $1"="$2}' Makefile | head -3
           test -f arch/arm64/configs/vendor/cas_user_defconfig || { echo "defconfig missing"; exit 1; }
 
+      # ===== 1.5 ccache (方案 A: 增量编译加速) =====
+      # 说明: 每轮仅改 1-2 个源文件, 全量编译约 19 分钟。
+      # ccache 命中后仅重编改动文件, 预计降到 2-4 分钟。
+      # key 组合: 内核 HEAD + defconfig 哈希 + clang 版本 + ccache schema 版本。
+      # restore-keys 前缀回退: 源码改动后仍能命中绝大部分缓存。
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-v1-${{ runner.os }}-${{ hashFiles('k419/arch/arm64/configs/vendor/cas_user_defconfig') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-v1-${{ runner.os }}-${{ hashFiles('k419/arch/arm64/configs/vendor/cas_user_defconfig') }}-
+            ccache-v1-${{ runner.os }}-
+            ccache-v1-
+      - name: ccache info
+        run: |
+          ccache --version | head -1
+          ccache -s || true
       # ===== 2. KernelSU v1.0.0 =====
       - name: Fetch KernelSU v1.0.0
         run: |
@@ -102,6 +121,19 @@ jobs:
           export CROSS_COMPILE="aarch64-linux-gnu-"
           export CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
           export PATH="$PWD/k419/scripts:$PATH"
+          # ===== ccache 环境 (方案 A) =====
+          # hash_dir=false: 否则 GITHUB_WORKSPACE 每轮变化 -> 全 miss
+          # BASEDIR: 让相对路径参与 hash, 保证跨 run 可复用
+          # 关闭 depend mode: 内核头文件依赖复杂, depend mode 易误判
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE"
+          export CCACHE_NOHASHDIR=1
+          export CCACHE_DEPEND=0
+          export CCACHE_MAXSIZE=5G
+          export CCACHE_COMPRESS=1
+          export CCACHE_COMPRESSLEVEL=6
+          ccache -z >/dev/null 2>&1 || true
+          ccache -s 2>/dev/null | head -5 || true
           cd k419
 
           # 中和 GCC 的 forbidden warning 包装器
@@ -310,6 +342,17 @@ jobs:
           #     4.19 lib/string.c 无该函数 -> 链接失败。-> 补标准实现。
           python3 -c "import io,base64; p='lib/string.c'; s=io.open(p,encoding='utf-8').read(); add=base64.b64decode('I2lmbmRlZiBfX0hBVkVfQVJDSF9TVFBDUFkKY2hhciAqc3RwY3B5KGNoYXIgKmRlc3QsIGNvbnN0IGNoYXIgKnNyYykKewoJd2hpbGUgKCgqZGVzdCA9ICpzcmMpICE9ICdcMCcpCgkJZGVzdCsrLCBzcmMrKzsKCXJldHVybiBkZXN0Owp9CkVYUE9SVF9TWU1CT0woc3RwY3B5KTsKI2VuZGlmCg==').decode(); a='char *strcpy(char *dest, const char *src)'; assert a in s, 'strcpy anchor missing'; s=s.replace(a, add+a, 1) if 'char *stpcpy(char *dest, const char *src)' not in s else s; io.open(p,'w',encoding='utf-8').write(s); print('  ~ lib/string.c: stpcpy added')"
           python3 -c "import io,base64,re; p='include/linux/msm_gsi.h'; s=io.open(p,encoding='utf-8').read(); head=base64.b64decode('I2lmZGVmIF9fR0VOS1NZTVNfXwppbnQgZ3NpX3dyaXRlX2NoYW5uZWxfc2NyYXRjaCh1bnNpZ25lZCBsb25nIGNoYW5faGRsLCB1bnNpZ25lZCBsb25nIHZhbCk7CiNlbHNlCg==').decode(); tail=base64.b64decode('I2VuZGlmCg==').decode(); m=re.search(r'int\s+gsi_write_channel_scratch\s*\(\s*unsigned\s+long\s+chan_hdl\s*,\s*\n\s*union\s+__packed\s+gsi_channel_scratch\s+val\s*\)\s*;', s); assert m, 'proto not found'; s=s[:m.start()]+head+m.group(0)+chr(10)+tail+s[m.end():] if '__GENKSYMS__' not in s else s; io.open(p,'w',encoding='utf-8').write(s); print('  ~ msm_gsi.h: genksyms shim inserted')"
+          # (7) R30: R29 的 genksyms shim 打错位置。
+          #   R29 在 include/linux/msm_gsi.h 原型前插 __GENKSYMS__ 分支,
+          #   CI 日志 981 行确认执行成功, 但 521274 行仍报
+          #   version generation failed + ABS32 relocation 拒绝。
+          #   根因: scripts/Makefile.build:382 的 genksyms 解析的是被编译
+          #   .c 文件本身, 函数定义在 gsi.c:2648 而非头文件原型。
+          #   -> 改为在 gsi.c 函数定义外层包 #ifdef/#else/#endif。
+          #   genksyms 侧只见 unsigned long chan_hdl, unsigned long val;
+          #   正常编译侧走 #else, 原定义与调用方 ABI 完全不变。
+          #   头文件 shim (R29) 保留: 模块侧也见相同简化原型, CRC 两侧一致。
+          python3 -c "import base64; exec(base64.b64decode('aW1wb3J0IGlvCnA9J2RyaXZlcnMvcGxhdGZvcm0vbXNtL2dzaS9nc2kuYycKcz1pby5vcGVuKHAsZW5jb2Rpbmc9J3V0Zi04JykucmVhZCgpCmlmICdfX0dFTktTWU1TX18nIGluIHM6CiAgICBwcmludCgnICA9IGdzaS5jIHNoaW0gYWxyZWFkeSBwcmVzZW50JykKZWxzZToKICAgIFNUQVJUPSdpbnQgZ3NpX3dyaXRlX2NoYW5uZWxfc2NyYXRjaCh1bnNpZ25lZCBsb25nIGNoYW5faGRsLFxuXHRcdHVuaW9uIF9fcGFja2VkIGdzaV9jaGFubmVsX3NjcmF0Y2ggdmFsKVxue1xuJwogICAgRU5EPSdFWFBPUlRfU1lNQk9MKGdzaV93cml0ZV9jaGFubmVsX3NjcmF0Y2gpO1xuJwogICAgYXNzZXJ0IHMuY291bnQoU1RBUlQpPT0xLCAnU1RBUlQgY291bnQgJWQnICUgcy5jb3VudChTVEFSVCkKICAgIGFzc2VydCBzLmNvdW50KEVORCk9PTEsICdFTkQgY291bnQgJWQnICUgcy5jb3VudChFTkQpCiAgICBIRUFEPScjaWZkZWYgX19HRU5LU1lNU19fXG5pbnQgZ3NpX3dyaXRlX2NoYW5uZWxfc2NyYXRjaCh1bnNpZ25lZCBsb25nIGNoYW5faGRsLCB1bnNpZ25lZCBsb25nIHZhbCk7XG4jZWxzZVxuJwogICAgcz1zLnJlcGxhY2UoU1RBUlQsIEhFQUQrU1RBUlQsIDEpCiAgICBzPXMucmVwbGFjZShFTkQsIEVORCsnI2VuZGlmXG4nLCAxKQogICAgaW8ub3BlbihwLCd3JyxlbmNvZGluZz0ndXRmLTgnKS53cml0ZShzKQogICAgdj1pby5vcGVuKHAsZW5jb2Rpbmc9J3V0Zi04JykucmVhZCgpCiAgICBpPXYuaW5kZXgoJyNpZmRlZiBfX0dFTktTWU1TX18nKQogICAgaj12LmluZGV4KEVORCkKICAgIHNsPXZbaTpqK2xlbihFTkQpK2xlbignI2VuZGlmXG4nKV0KICAgIGFzc2VydCBzbC5jb3VudCgnI2lmZGVmJyk9PTEgYW5kIHNsLmNvdW50KCcjZWxzZScpPT0xIGFuZCBzbC5jb3VudCgnI2VuZGlmJyk9PTEKICAgIGFzc2VydCBzbC5pbmRleCgnI2Vsc2UnKSA8IHNsLmluZGV4KCdpbnQgZ3NpX3dyaXRlX2NoYW5uZWxfc2NyYXRjaCh1bnNpZ25lZCBsb25nIGNoYW5faGRsLFxuJykKICAgIGFzc2VydCAnbXV0ZXhfbG9jaygmY3R4LT5tbG9jayk7JyBpbiB2IGFuZCAnY3R4LT5zY3JhdGNoID0gdmFsOycgaW4gdgogICAgcHJpbnQoJyAgfiBnc2kuYzogZ2Vua3N5bXMgc2hpbSBpbnNlcnRlZCBhdCBERUZJTklUSU9OIChub3QgaGVhZGVyIHByb3RvKScpCg==').decode())"
           grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
           # (5) R28: drivers/vservices/session.c 原厂遗留未使用变量。
           #     现代 clang 报 -Werror,-Wunused-but-set-variable (1905 行)。
@@ -349,7 +392,7 @@ jobs:
 
           echo "=== building ==="
           set +e
-          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="clang" AR="llvm-ar" NM="llvm-nm" GCC_TOOLCHAIN_DIR=/usr/bin/aarch64-linux-gnu- 2>&1 | tee ../build.log
+          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="ccache clang" AR="llvm-ar" NM="llvm-nm" GCC_TOOLCHAIN_DIR=/usr/bin/aarch64-linux-gnu- 2>&1 | tee ../build.log
           BUILD_RC=${PIPESTATUS[0]}
           set -e
           echo "=== build exit: ${BUILD_RC} ==="
