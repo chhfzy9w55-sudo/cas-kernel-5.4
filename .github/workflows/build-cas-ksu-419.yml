@@ -307,6 +307,12 @@ jobs:
           #   multiple definition of `yylloc'; dtc-parser.tab.o / dtc-lexer.lex.o
           # 解法: 给 HOSTCFLAGS 追加 -fcommon 恢复旧式 common 符号语义。
           # 这是 4.19 树在现代 CI 镜像上的已知必需修复, 不改任何内核逻辑。
+          # R25 兜底: Makefile:513 强制 -no-integrated-as 会让 clang 把
+          # arch/arm64/Makefile:76 的 AS += -EL 转给外部汇编器, 而 CI
+          # 主机 as 是 x86 的, 直接报 unrecognized option -EL。
+          # 改用 clang 集成汇编器 (与 Android 官方 clang 构建一致)。
+          sed -i 's|^CLANG_FLAGS	+= -no-integrated-as$|# CLANG_FLAGS -no-integrated-as removed for 4.19 CI|' Makefile
+          grep -n 'no-integrated-as' Makefile || echo '  - -no-integrated-as neutralized'
           make ARCH=arm64 HOSTCFLAGS="-fcommon" scripts/dtc/dtc 2>&1 | tail -5 || true
 
           # 说明: cas-q-oss 为 MIUI 定制树, 原厂 build.config.common 未设置 OUT。
@@ -323,7 +329,7 @@ jobs:
 
           echo "=== building ==="
           set +e
-          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="clang" AS="aarch64-linux-gnu-as" AR="llvm-ar" NM="llvm-nm" 2>&1 | tee ../build.log
+          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="clang" AS="clang --target=aarch64-linux-gnu -fintegrated-as" AR="llvm-ar" NM="llvm-nm" 2>&1 | tee ../build.log
           BUILD_RC=${PIPESTATUS[0]}
           set -e
           echo "=== build exit: ${BUILD_RC} ==="
