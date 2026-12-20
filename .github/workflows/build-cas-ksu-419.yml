@@ -295,11 +295,16 @@ jobs:
             sed -i 's|return strncpy_from_user_nofault(dst, unsafe_addr, count);|return strncpy_from_user(dst, unsafe_addr, count); /* 4.19: nofault variant absent */|' drivers/kernelsu/kernel_compat.c
           fi
           # (4) R19: core_hook.c 需要 struct mount 的完整定义才能调用 do_umount。
-          #     4.19 的 include/linux/mount.h 只做前向声明; -I$(fs include path 对
+          #     4.19 的 include/linux/mount.h 只做前向声明; -I$(srctree)/fs 无效 对
           #     <linux/mount.h> 无效 (linux/ 前缀先命中 include/)。故用相对路径
           #     直接包含 fs/mount.h (含 struct mount 与 real_mount inline)。
             python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='#include <linux/mount.h>'; b='#include <linux/mount.h>'+chr(10)+'#include '+chr(34)+'../../fs/mount.h'+chr(34)+' /* 4.19: struct mount def */'; assert a in s, 'linux/mount.h include not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: fs/mount.h included (struct mount def)')"
           grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
+          # (5) R27: drivers/vservices/session.c:1907 原厂遗留未使用变量
+          #     (vs_session_handle_message 内 transport 赋值后从未使用)
+          #     现代 clang 报 -Werror,-Wunused-but-set-variable。
+          #     最小修复: 删除该声明与赋值 (不改任何逻辑)。
+          python3 -c "import io; p='drivers/vservices/session.c'; s=io.open(p,encoding='utf-8').read(); a='\tstruct vs_transport *transport;\n'; b='\ttransport = session->transport;\n'; assert s.count(a)>=1, 'decl not found'; assert s.count(b)>=1, 'assign not found'; io.open(p,'w',encoding='utf-8').write(s.replace(a,'',1).replace(b,'',1)); print('  ~ vservices/session.c: unused transport removed')"
 
           # host 工具 scripts/dtc 修复
           # 4.19 的 dtc-lexer.l 使用旧的 yylloc 声明, 与现代 bison 2.6+ 及
