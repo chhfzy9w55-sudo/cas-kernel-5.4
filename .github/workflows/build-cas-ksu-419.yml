@@ -299,6 +299,17 @@ jobs:
           #     <linux/mount.h> 无效 (linux/ 前缀先命中 include/)。故用相对路径
           #     直接包含 fs/mount.h (含 struct mount 与 real_mount inline)。
             python3 -c "import io; p='drivers/kernelsu/core_hook.c'; s=io.open(p,encoding='utf-8').read(); a='#include <linux/mount.h>'; b='#include <linux/mount.h>'+chr(10)+'#include '+chr(34)+'../../fs/mount.h'+chr(34)+' /* 4.19: struct mount def */'; assert a in s, 'linux/mount.h include not matched'; io.open(p,'w',encoding='utf-8').write(s.replace(a,b,1)); print('  ~ core_hook.c: fs/mount.h included (struct mount def)')"
+          # (6) R29: vmlinux 链接期 2 个错误 (编译已全部通过, 仅链接失败)。
+          #   错误1 relocation R_AARCH64_ABS32 against __crc_gsi_write_channel_scratch
+          #     MODPOST 先告警 version generation failed (genksyms 解析不了
+          #     union __packed gsi_channel_scratch 按值传参), __crc_* 为 0
+          #     占位, 与 arm64 的 -shared(PIE) vmlinux 链接不兼容。
+          #     -> 加 __GENKSYMS__ 简化原型, ABI 不变 (16B union 走两个 8B 寄存器)。
+          #   错误2 undefined symbol: stpcpy (referenced by tty_io.c:1137)
+          #     clang 把 sprintf(p, "%s", s) 优化成 stpcpy 内建调用,
+          #     4.19 lib/string.c 无该函数 -> 链接失败。-> 补标准实现。
+          python3 -c "import io,base64; p='lib/string.c'; s=io.open(p,encoding='utf-8').read(); add=base64.b64decode('I2lmbmRlZiBfX0hBVkVfQVJDSF9TVFBDUFkKY2hhciAqc3RwY3B5KGNoYXIgKmRlc3QsIGNvbnN0IGNoYXIgKnNyYykKewoJd2hpbGUgKCgqZGVzdCA9ICpzcmMpICE9ICdcMCcpCgkJZGVzdCsrLCBzcmMrKzsKCXJldHVybiBkZXN0Owp9CkVYUE9SVF9TWU1CT0woc3RwY3B5KTsKI2VuZGlmCg==').decode(); a='char *strcpy(char *dest, const char *src)'; assert a in s, 'strcpy anchor missing'; s=s.replace(a, add+a, 1) if 'char *stpcpy(char *dest, const char *src)' not in s else s; io.open(p,'w',encoding='utf-8').write(s); print('  ~ lib/string.c: stpcpy added')"
+          python3 -c "import io,base64,re; p='include/linux/msm_gsi.h'; s=io.open(p,encoding='utf-8').read(); head=base64.b64decode('I2lmZGVmIF9fR0VOS1NZTVNfXwppbnQgZ3NpX3dyaXRlX2NoYW5uZWxfc2NyYXRjaCh1bnNpZ25lZCBsb25nIGNoYW5faGRsLCB1bnNpZ25lZCBsb25nIHZhbCk7CiNlbHNlCg==').decode(); tail=base64.b64decode('I2VuZGlmCg==').decode(); m=re.search(r'int\s+gsi_write_channel_scratch\s*\(\s*unsigned\s+long\s+chan_hdl\s*,\s*\n\s*union\s+__packed\s+gsi_channel_scratch\s+val\s*\)\s*;', s); assert m, 'proto not found'; s=s[:m.start()]+head+m.group(0)+chr(10)+tail+s[m.end():] if '__GENKSYMS__' not in s else s; io.open(p,'w',encoding='utf-8').write(s); print('  ~ msm_gsi.h: genksyms shim inserted')"
           grep -n 'i_security\|do_umount\|strncpy_from_user(' drivers/kernelsu/sucompat.c drivers/kernelsu/core_hook.c drivers/kernelsu/kernel_compat.c | head -8
           # (5) R28: drivers/vservices/session.c 原厂遗留未使用变量。
           #     现代 clang 报 -Werror,-Wunused-but-set-variable (1905 行)。
