@@ -86,7 +86,7 @@ jobs:
           export ARCH=arm64
           export SUBARCH=arm64
           # 与原厂 build.config.common 一致的 clang + LLD 组合
-          export CC="clang --target=aarch64-linux-gnu -fintegrated-as"
+          export CC="clang"
           export LD="ld.lld"
           # 4.19 不支持 统一 LLVM 工具链变量 (5.4 才引入)。逐个显式指定 LLVM 工具链,
           # 否则 Makefile:383 会回落到 $(CROSS_COMPILE)ld (GNU ld), 而
@@ -323,7 +323,7 @@ jobs:
 
           echo "=== building ==="
           set +e
-          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" CC="clang --target=aarch64-linux-gnu -fintegrated-as" AR="llvm-ar" NM="llvm-nm" 2>&1 | tee ../build.log
+          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="clang" AS="aarch64-linux-gnu-as" AR="llvm-ar" NM="llvm-nm" 2>&1 | tee ../build.log
           BUILD_RC=${PIPESTATUS[0]}
           set -e
           echo "=== build exit: ${BUILD_RC} ==="
