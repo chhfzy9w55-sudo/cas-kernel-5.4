@@ -307,12 +307,14 @@ jobs:
           #   multiple definition of `yylloc'; dtc-parser.tab.o / dtc-lexer.lex.o
           # 解法: 给 HOSTCFLAGS 追加 -fcommon 恢复旧式 common 符号语义。
           # 这是 4.19 树在现代 CI 镜像上的已知必需修复, 不改任何内核逻辑。
-          # R25 兜底: Makefile:513 强制 -no-integrated-as 会让 clang 把
-          # arch/arm64/Makefile:76 的 AS += -EL 转给外部汇编器, 而 CI
-          # 主机 as 是 x86 的, 直接报 unrecognized option -EL。
-          # 改用 clang 集成汇编器 (与 Android 官方 clang 构建一致)。
-          sed -i 's|^CLANG_FLAGS	+= -no-integrated-as$|# CLANG_FLAGS -no-integrated-as removed for 4.19 CI|' Makefile
-          grep -n 'no-integrated-as' Makefile || echo '  - -no-integrated-as neutralized'
+          # R26: vdso 必须用 GNU aarch64-as (clang 集成汇编器对
+          # note.S 的 section flags 与 gettimeofday.S 的宏参数处理不兼容)。
+          # Makefile:506 用 `which $(CROSS_COMPILE)elfedit` 推导 --prefix,
+          # 找不到时 prefix 为空 -> clang 回落主机 as 报 -EL。故显式补装并校验。
+          if ! command -v aarch64-linux-gnu-elfedit >/dev/null 2>&1; then
+            sudo apt-get install -y binutils-aarch64-linux-gnu
+          fi
+          command -v aarch64-linux-gnu-elfedit && command -v aarch64-linux-gnu-as
           make ARCH=arm64 HOSTCFLAGS="-fcommon" scripts/dtc/dtc 2>&1 | tail -5 || true
 
           # 说明: cas-q-oss 为 MIUI 定制树, 原厂 build.config.common 未设置 OUT。
@@ -329,7 +331,7 @@ jobs:
 
           echo "=== building ==="
           set +e
-          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="clang" AS="clang --target=aarch64-linux-gnu -fintegrated-as" AR="llvm-ar" NM="llvm-nm" 2>&1 | tee ../build.log
+          make -j"$(nproc)" ARCH=arm64 HOSTCFLAGS="-fcommon" LD="ld.lld" REAL_CC="clang" AR="llvm-ar" NM="llvm-nm" GCC_TOOLCHAIN_DIR=/usr/bin/aarch64-linux-gnu- 2>&1 | tee ../build.log
           BUILD_RC=${PIPESTATUS[0]}
           set -e
           echo "=== build exit: ${BUILD_RC} ==="
