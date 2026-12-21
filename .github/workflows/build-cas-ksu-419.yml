@@ -432,7 +432,7 @@ jobs:
           chmod +x ksu419/build_ak3_ksu419.sh
           ./ksu419/build_ak3_ksu419.sh \
             k419/arch/arm64/boot/Image \
-            ksu419/ak3_template \
+            ksu419 \
             "$PWD/AK3_KSU_419.zip" 2>&1 | tee ak3_build.log
 
       # ===== 6. 产物归档 =====
