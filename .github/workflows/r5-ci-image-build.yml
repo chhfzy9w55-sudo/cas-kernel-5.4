@@ -9,8 +9,6 @@ name: r5-ci-image-build
 
 on:
   workflow_dispatch:
-  push:
-    branches: [ r5-ci-image-build ]
 
 env:
   BASE_COMMIT: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
@@ -54,6 +52,16 @@ jobs:
           set -e
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang-14 lld-14 llvm-14 bc bison flex libelf-dev libssl-dev ccache
+          # LLVM=1 分支使用无版本后缀的工具名（clang/ld.lld/llvm-ar/...），
+          # scripts/Kconfig.include:36 会对 $(LD) 做 command -v 检查，缺软链会直接报
+          # "linker 'ld.lld' not found"。故必须建立全部无后缀软链。
+          for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
+            sudo ln -sf "$(command -v ${t}-14)" "/usr/local/bin/${t}"
+          done
+          echo "--- no-suffix symlinks ---"
+          for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
+            printf '%-14s -> %s\n' "$t" "$(readlink -f "/usr/local/bin/$t" 2>/dev/null || echo MISSING)"
+          done
           {
             echo "=== toolchain ==="
             clang-14 --version | head -2
