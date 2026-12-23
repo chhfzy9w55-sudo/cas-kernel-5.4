@@ -54,7 +54,12 @@ jobs:
         run: |
           set -e
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 bc bison flex libelf-dev libssl-dev ccache
+          # 必须安装 aarch64 交叉 binutils/gcc：CROSS_COMPILE=aarch64-linux-gnu- 下
+          # LLVM_IAS 未启用时，Kbuild 用 $(CROSS_COMPILE)as 作为汇编器。
+          # 缺它则回退到 x86 /usr/bin/as，报 "unrecognized option '-EL'"。
+          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libelf-dev libssl-dev ccache device-tree-compiler xz-utils
           # LLVM=1 分支使用无版本后缀的工具名（clang/ld.lld/llvm-ar/...），
           # scripts/Kconfig.include:36 会对 $(LD) 做 command -v 检查，缺软链会直接报
           # "linker 'ld.lld' not found"。故必须建立全部无后缀软链。
@@ -73,6 +78,12 @@ jobs:
             echo "  runner   : $(. /etc/os-release; echo $PRETTY_NAME)"
             exit 1
           fi
+          # 交叉工具链硬断言
+          for t in aarch64-linux-gnu-as aarch64-linux-gnu-gcc aarch64-linux-gnu-ld \
+                   aarch64-linux-gnu-objcopy aarch64-linux-gnu-ar; do
+            command -v "$t" >/dev/null || { echo "FATAL: $t missing"; exit 1; }
+          done
+          echo "aarch64-linux-gnu-as : $(aarch64-linux-gnu-as --version | head -1)"
           echo "TOOLCHAIN_IDENTITY_OK"
           echo "--- no-suffix symlinks ---"
           for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
