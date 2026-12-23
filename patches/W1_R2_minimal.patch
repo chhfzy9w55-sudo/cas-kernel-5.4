@@ -1,0 +1,15 @@
+From: cas-5.4-development <noreply>
+Subject: [PATCH] mm: drop incorrect SPF vm_write_begin mmap_sem assertion (minimal)
+X-Base-Commit: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
+---
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -1553,8 +1553,6 @@
+          * Isolated vma might be freed without exclusive mmap_lock but
+          * speculative page fault handler still needs to know it was changed.
+          */
+-        if (!RB_EMPTY_NODE(&vma->vm_rb))
+-		WARN_ON_ONCE(!rwsem_is_locked(&(vma->vm_mm)->mmap_sem));
+ 	/*
+ 	 * The reads never spins and preemption
+ 	 * disablement is not required.
