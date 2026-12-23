@@ -22,7 +22,10 @@ env:
 
 jobs:
   build-image:
-    runs-on: ubuntu-22.04
+    # 必须用 24.04：其 clang-14 = 1:14.0.6-19build4，与本地基线 .config 的
+    # CONFIG_CC_VERSION_TEXT="Ubuntu clang version 14.0.6" 完全一致。
+    # 22.04 (jammy) 的 clang-14 是 14.0.0-1ubuntu1.1，会产出不同的 .config SHA。
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
 
     steps:
@@ -58,6 +61,19 @@ jobs:
           for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
             sudo ln -sf "$(command -v ${t}-14)" "/usr/local/bin/${t}"
           done
+          # 工具链身份硬断言：clang 版本字符串必须精确匹配本地基线，
+          # 否则 .config 中 CONFIG_CC_VERSION_TEXT / CONFIG_CLANG_VERSION 会不同，
+          # 导致 .config SHA256 偏离 4f3ae670...
+          CLANG_V=$(clang-14 --version | head -1)
+          echo "clang-14 version = [$CLANG_V]"
+          if [ "$CLANG_V" != "Ubuntu clang version 14.0.6" ]; then
+            echo "FATAL: clang version mismatch"
+            echo "  got      : $CLANG_V"
+            echo "  required : Ubuntu clang version 14.0.6"
+            echo "  runner   : $(. /etc/os-release; echo $PRETTY_NAME)"
+            exit 1
+          fi
+          echo "TOOLCHAIN_IDENTITY_OK"
           echo "--- no-suffix symlinks ---"
           for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
             printf '%-14s -> %s\n' "$t" "$(readlink -f "/usr/local/bin/$t" 2>/dev/null || echo MISSING)"
