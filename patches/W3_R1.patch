@@ -1,0 +1,52 @@
+From: cas-5.4-development <noreply>
+Subject: [PATCH] scsi: ufs: defensive NULL guard around devfreq calls (redundant, not a fix)
+X-Base-Commit: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
+---
+--- a/drivers/scsi/ufs/ufshcd.c
++++ b/drivers/scsi/ufs/ufshcd.c
+@@ -1343,7 +1343,16 @@
+ 	hba->clk_scaling.is_suspended = false;
+ 	spin_unlock_irqrestore(hba->host->host_lock, irq_flags);
+ 
+-	devfreq_resume_device(hba->devfreq);
++	/*
++	 * Defensive redundant check: hba->devfreq may be NULL (clk_scaling
++	 * unsupported, devfreq init failed/skipped, or after devfreq_remove).
++	 * devfreq_suspend_device()/devfreq_resume_device() already handle NULL
++	 * internally (return -EINVAL without dereference), and this caller
++	 * discards the return value; skipping the call here only makes the
++	 * intent explicit. This is NOT a crash fix.
++	 */
++	if (hba->devfreq)
++		devfreq_resume_device(hba->devfreq);
+ }
+ 
+ static int ufshcd_devfreq_target(struct device *dev,
+@@ -1519,7 +1528,16 @@
+ {
+ 	unsigned long flags;
+ 
+-	devfreq_suspend_device(hba->devfreq);
++	/*
++	 * Defensive redundant check: hba->devfreq may be NULL (clk_scaling
++	 * unsupported, devfreq init failed/skipped, or after devfreq_remove).
++	 * devfreq_suspend_device()/devfreq_resume_device() already handle NULL
++	 * internally (return -EINVAL without dereference), and this caller
++	 * discards the return value; skipping the call here only makes the
++	 * intent explicit. This is NOT a crash fix.
++	 */
++	if (hba->devfreq)
++		devfreq_suspend_device(hba->devfreq);
+ 	spin_lock_irqsave(hba->host->host_lock, flags);
+ 	hba->clk_scaling.window_start_t = 0;
+ 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+@@ -1559,7 +1577,8 @@
+ 	}
+ 	spin_unlock_irqrestore(hba->host->host_lock, flags);
+ 
+-	if (resume)
++	/* Defensive redundant check; API handles NULL (see above). */
++	if (resume && hba->devfreq)
+ 		devfreq_resume_device(hba->devfreq);
+ }
+ 
