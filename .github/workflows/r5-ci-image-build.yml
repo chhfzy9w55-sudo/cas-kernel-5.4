@@ -1,0 +1,334 @@
+name: r5-ci-image-build
+
+# R5-CI: 首次远端裸 Image 构建
+# 基线: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
+# 补丁: W-1-R2 / W-3-R1 (SHA 先验后应用)
+# 配置: 与 R5-1b 同链, 目标 4f3ae67015d3cab65c25acd3e94149cc6adebd997c499354088880e80d7bb382
+# 工具链: clang/LLVM 14.0.6 (固定版本, 避免 .config 哈希漂移)
+# 并发: -j2 (保守, 首次构建)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ r5-ci-image-build ]
+
+env:
+  BASE_COMMIT: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
+  UPSTREAM_REPO: https://github.com/rofikkerneldev/qgki_kona_5.4.git
+  EXPECT_CONFIG: 4f3ae67015d3cab65c25acd3e94149cc6adebd997c499354088880e80d7bb382
+  EXPECT_MMH: 23321392ea3df85a11c0c4b3ee71a9406b735404953832640c7817010eae2d28
+  EXPECT_UFSHCD: 4f63fa84ce5da9bb49eefd3546421c8efa3351335528b271d3d84f0f00132e2d
+  EXPECT_W1: 00d9831175152c10de85f3d82282cb97d1525842036a7a3acefda910c22fc46b
+  EXPECT_W3: 30c471822f16039f2f845512aa19932db480d798c42c18ef024fe68dae47bd81
+  JOBS: 2
+
+jobs:
+  build-image:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: 0. Checkout (仅取 workflow 与 patches, 深度 1)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 1. Runner 环境快照
+        run: |
+          set -e
+          mkdir -p "$GITHUB_WORKSPACE/_ci"
+          OUT="$GITHUB_WORKSPACE/_ci/env.txt"
+          {
+            echo "=== runner ==="
+            uname -a
+            echo "--- cpu ---"; nproc; lscpu | grep -E 'Model name|^CPU\(s\)' || true
+            echo "--- mem ---"; free -h || true
+            echo "--- disk ---"; df -h "$GITHUB_WORKSPACE"
+            echo "--- os ---"; cat /etc/os-release | head -3
+            echo "=== start_time ==="
+            date -u '+%Y-%m-%d %H:%M:%S UTC'
+          } | tee "$OUT"
+
+      - name: 2. 安装 clang/LLVM 14.0.6 (固定版本)
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang-14 lld-14 llvm-14 bc bison flex libelf-dev libssl-dev ccache
+          {
+            echo "=== toolchain ==="
+            clang-14 --version | head -2
+            ld.lld-14 --version | head -1
+            llvm-ar-14 --version | head -1
+            llvm-nm-14 --version | head -1
+            llvm-objcopy-14 --version | head -1
+            llvm-objdump-14 --version | head -1
+            llvm-strip-14 --version | head -1
+            llvm-readelf-14 --version | head -1
+            llvm-size-14 --version | head -1
+            make --version | head -1
+            gcc --version | head -1
+            ccache --version | head -1
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+
+      - name: 3. 拉取源码并固定基线 commit
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          git clone "$UPSTREAM_REPO" kernel54
+          cd kernel54
+          git checkout "$BASE_COMMIT"
+          GOT=$(git rev-parse HEAD)
+          echo "checkout HEAD = $GOT"
+          [ "$GOT" = "$BASE_COMMIT" ] || { echo "FATAL: base commit mismatch"; exit 1; }
+          {
+            echo "=== source ==="
+            echo "repo   = $UPSTREAM_REPO"
+            echo "base   = $BASE_COMMIT"
+            echo "HEAD   = $GOT"
+            echo "branch = $(git rev-parse --abbrev-ref HEAD)"
+            echo "desc   = $(git log -1 --pretty='%h %s')"
+            echo "date   = $(git log -1 --pretty='%cI')"
+            echo "--- baseline file hashes (pre-patch) ---"
+            sha256sum include/linux/mm.h drivers/scsi/ufs/ufshcd.c
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+
+      - name: 4. 补丁 SHA256 先验后应用
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          W1=patches/W1_R2_minimal.patch
+          W3=patches/W3_R1.patch
+          [ -f "$W1" ] || { echo "FATAL: $W1 missing"; exit 1; }
+          [ -f "$W3" ] || { echo "FATAL: $W3 missing"; exit 1; }
+          H1=$(sha256sum "$W1" | awk '{print $1}')
+          H3=$(sha256sum "$W3" | awk '{print $1}')
+          echo "W1 sha = $H1"
+          echo "W3 sha = $H3"
+          [ "$H1" = "$EXPECT_W1" ] || { echo "FATAL: W1 sha mismatch (got $H1 want $EXPECT_W1)"; exit 1; }
+          [ "$H3" = "$EXPECT_W3" ] || { echo "FATAL: W3 sha mismatch (got $H3 want $EXPECT_W3)"; exit 1; }
+          cd kernel54
+          git apply --check "$GITHUB_WORKSPACE/$W1" || { echo "FATAL: W1 apply --check failed"; exit 1; }
+          git apply --check "$GITHUB_WORKSPACE/$W3" || { echo "FATAL: W3 apply --check failed"; exit 1; }
+          git apply "$GITHUB_WORKSPACE/$W1"
+          git apply "$GITHUB_WORKSPACE/$W3"
+          {
+            echo "=== patches applied ==="
+            echo "W1 sha = $H1"
+            echo "W3 sha = $H3"
+            echo "--- post-patch file hashes ---"
+            sha256sum include/linux/mm.h drivers/scsi/ufs/ufshcd.c
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          M=$(sha256sum include/linux/mm.h | awk '{print $1}')
+          U=$(sha256sum drivers/scsi/ufs/ufshcd.c | awk '{print $1}')
+          [ "$M" = "$EXPECT_MMH" ] || { echo "FATAL: mm.h post-patch sha mismatch (got $M want $EXPECT_MMH)"; exit 1; }
+          [ "$U" = "$EXPECT_UFSHCD" ] || { echo "FATAL: ufshcd.c post-patch sha mismatch (got $U want $EXPECT_UFSHCD)"; exit 1; }
+          echo "PATCH_OK: both post-patch hashes match expected"
+
+      - name: 5. 配置生成 (R5-1b 同链, 30 条 scripts/config)
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/kernel54"
+
+          export ARCH=arm64
+          export LLVM=1
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CC="ccache clang-14"
+          export CXX="ccache clang++-14"
+          export CCACHE_DIR=$HOME/.cache/ccache
+          export CCACHE_COMPILERCHECK=content
+          export LD=ld.lld-14
+          export AR=llvm-ar-14
+          export NM=llvm-nm-14
+          export OBJCOPY=llvm-objcopy-14
+          export OBJDUMP=llvm-objdump-14
+          export STRIP=llvm-strip-14
+          export HOSTCC=clang-14
+          export HOSTLD=ld.lld-14
+          export READELF=llvm-readelf-14
+          export OBJSIZE=llvm-size-14
+
+          mkdir -p /tmp/ccache-masquerade
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang++
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang-14
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang++-14
+          export PATH="/tmp/ccache-masquerade:$PATH"
+
+          echo "=== [S1] make gki_defconfig ==="
+          make O=out gki_defconfig
+          echo "S1 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+
+          echo "=== [S2] merge kona_QGKI.config (cwd=out) ==="
+          ( cd out && ../scripts/kconfig/merge_config.sh -m .config ../arch/arm64/configs/vendor/kona_QGKI.config )
+          echo "S2 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+
+          echo "=== [S3] 30 条 scripts/config ==="
+          set -x
+          bash scripts/config --file out/.config --enable  I2C
+          bash scripts/config --file out/.config --enable  POWER_SUPPLY
+          bash scripts/config --file out/.config --enable  INPUT
+          bash scripts/config --file out/.config --enable  INPUT_MISC
+          bash scripts/config --file out/.config --enable  MHI_BUS
+          bash scripts/config --file out/.config --enable  SM_GCC_KONA
+          bash scripts/config --file out/.config --enable  QCOM_PDC
+          bash scripts/config --file out/.config --enable  SCSI_UFS_QCOM
+          bash scripts/config --file out/.config --enable  SCSI_UFSHCD_PLATFORM
+          bash scripts/config --file out/.config --disable USB_PD_POLICY
+          bash scripts/config --file out/.config --enable  ARCH_QCOM
+          bash scripts/config --file out/.config --enable  MSM_GENI_SE
+          bash scripts/config --file out/.config --enable  SERIAL_MSM_GENI
+          bash scripts/config --file out/.config --enable  SERIAL_MSM_GENI_CONSOLE
+          bash scripts/config --file out/.config --disable QCOM_GENI_SE
+          bash scripts/config --file out/.config --disable EFI
+          bash scripts/config --file out/.config --disable EFI_STUB
+          bash scripts/config --file out/.config --disable EFI_ARM_STUB
+          bash scripts/config --file out/.config --disable DRM_MSM
+          bash scripts/config --file out/.config --enable  REGULATOR_RPMH_VENDOR
+          bash scripts/config --file out/.config --enable  QCOM_COMMAND_DB
+          bash scripts/config --file out/.config --disable LTO_CLANG
+          bash scripts/config --file out/.config --enable  LTO_NONE
+          bash scripts/config --file out/.config --disable MODULE_SIG_FORCE
+          bash scripts/config --file out/.config --enable  EROFS_FS
+          bash scripts/config --file out/.config --enable  EROFS_FS_ZIP
+          bash scripts/config --file out/.config --enable  INPUT_TOUCHSCREEN
+          bash scripts/config --file out/.config --enable  TOUCHSCREEN_STMFTS
+          bash scripts/config --file out/.config --enable  ION_MSM_HEAPS
+          bash scripts/config --file out/.config --enable  ION_SYSTEM_HEAP
+          set +x
+          echo "S3 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+
+          echo "=== [S4] olddefconfig ==="
+          make O=out ARCH=arm64 olddefconfig
+          echo "S4 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+
+      - name: 6. 配置断言 (SHA256 + 关键符号)
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/kernel54"
+          GOT=$(sha256sum out/.config | awk '{print $1}')
+          LINES=$(wc -l < out/.config)
+          echo "final .config sha = $GOT  lines=$LINES  expect=$EXPECT_CONFIG"
+          {
+            echo "=== config ==="
+            echo "sha   = $GOT"
+            echo "lines = $LINES"
+            echo "expect= $EXPECT_CONFIG"
+            echo "--- compiler identity ---"
+            grep -E '^CONFIG_(CC_VERSION_TEXT|CC_IS_CLANG|CC_IS_GCC|GCC_VERSION|CLANG_VERSION|LD_IS_LLD)=' out/.config || true
+            echo "--- required symbols ---"
+            grep -E '^(CONFIG_QGKI|CONFIG_SPECULATIVE_PAGE_FAULT|CONFIG_MMU|CONFIG_SMP|CONFIG_ARM64_PAGE_SHIFT)=' out/.config || true
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          # 关键符号断言
+          grep -q '^CONFIG_QGKI=y$' out/.config || { echo "FATAL: CONFIG_QGKI != y"; exit 1; }
+          grep -q '^CONFIG_SPECULATIVE_PAGE_FAULT=y$' out/.config || { echo "FATAL: CONFIG_SPECULATIVE_PAGE_FAULT != y"; exit 1; }
+          grep -q '^CONFIG_MMU=y$' out/.config || { echo "FATAL: CONFIG_MMU != y"; exit 1; }
+          grep -q '^CONFIG_SMP=y$' out/.config || { echo "FATAL: CONFIG_SMP != y"; exit 1; }
+          grep -q '^CONFIG_ARM64_PAGE_SHIFT=12$' out/.config || { echo "FATAL: CONFIG_ARM64_PAGE_SHIFT != 12"; exit 1; }
+          # 完整 SHA 断言
+          if [ "$GOT" != "$EXPECT_CONFIG" ]; then
+            echo "FATAL: .config sha mismatch (got $GOT want $EXPECT_CONFIG)"
+            echo "--- 上下文: 编译器身份符号 ---"
+            grep -E '^CONFIG_(CC_VERSION_TEXT|CLANG_VERSION)=' out/.config || true
+            exit 1
+          fi
+          echo "CONFIG_OK: sha + all 5 required symbols match"
+
+      - name: 7. 构建裸 Image (-j2)
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/kernel54"
+
+          export ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu-
+          export CC="ccache clang-14" CXX="ccache clang++-14"
+          export CCACHE_DIR=$HOME/.cache/ccache CCACHE_COMPILERCHECK=content
+          export LD=ld.lld-14 AR=llvm-ar-14 NM=llvm-nm-14 OBJCOPY=llvm-objcopy-14
+          export OBJDUMP=llvm-objdump-14 STRIP=llvm-strip-14 HOSTCC=clang-14 HOSTLD=ld.lld-14
+          export READELF=llvm-readelf-14 OBJSIZE=llvm-size-14
+          mkdir -p /tmp/ccache-masquerade
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang++
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang-14
+          ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang++-14
+          export PATH="/tmp/ccache-masquerade:$PATH"
+
+          ccache -z || true
+          echo "=== build start: $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+          set +e
+          set -o pipefail
+          make O=out -j"$JOBS" \
+            LLVM=1 \
+            CC="ccache clang-14" \
+            CXX="ccache clang++-14" \
+            READELF=llvm-readelf-14 \
+            OBJSIZE=llvm-size-14 \
+            KCFLAGS="-Wno-align-mismatch -Wno-error -Wno-void-pointer-to-int-cast -Wno-unused-const-variable -Wno-section -Wno-misleading-indentation" \
+            Image 2>&1 | tee "$GITHUB_WORKSPACE/_ci/build.log"
+          RC=${PIPESTATUS[0]}
+          set -e
+          echo "=== build end: $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+          echo "BUILD_RC=$RC"
+          echo "$RC" > "$GITHUB_WORKSPACE/_ci/build.rc"
+          {
+            echo "=== build ==="
+            echo "rc    = $RC"
+            echo "jobs  = $JOBS"
+            echo "ccache:"; ccache -s || true
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          exit "$RC"
+
+      - name: 8. 产物核验与 SHA256
+        if: always()
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/kernel54"
+          IMG=out/arch/arm64/boot/Image
+          VM=out/vmlinux
+          SM=out/System.map
+          {
+            echo "=== artifacts ==="
+            for f in "$IMG" "$VM" "$SM" out/.config; do
+              if [ -f "$f" ]; then
+                echo "$f : EXISTS size=$(stat -c %s "$f")"
+              else
+                echo "$f : MISSING"
+              fi
+            done
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          # 复制产物到 _ci/ 便于归档
+          mkdir -p "$GITHUB_WORKSPACE/_ci/artifacts"
+          for f in "$IMG" "$VM" "$SM" out/.config; do
+            [ -f "$f" ] && cp -v "$f" "$GITHUB_WORKSPACE/_ci/artifacts/$(basename "$f")" || true
+          done
+          # 生成 SHA256 清单
+          ( cd "$GITHUB_WORKSPACE/_ci/artifacts" && sha256sum * > SHA256SUMS 2>/dev/null || true; cat SHA256SUMS || true )
+          # Image 头 16 字节 (确认非 MZ/ELF 包装)
+          if [ -f "$IMG" ]; then
+            echo "--- Image first 16 bytes ---"
+            xxd -l 16 "$IMG" || true
+            echo "--- file type ---"
+            file "$IMG" || true
+          fi
+          # 日志统计
+          if [ -f "$GITHUB_WORKSPACE/_ci/build.log" ]; then
+            echo "--- build.log stats ---"
+            echo "lines  = $(wc -l < "$GITHUB_WORKSPACE/_ci/build.log")"
+            echo "errors = $(grep -cE '\berror:|\*\*\* \[.*\] Error ' "$GITHUB_WORKSPACE/_ci/build.log" || true)"
+            echo "warns  = $(grep -cE '\bwarning:' "$GITHUB_WORKSPACE/_ci/build.log" || true)"
+          fi
+
+      - name: 9. 上传产物
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r5-ci-image-${{ github.run_id }}
+          path: |
+            _ci/artifacts/Image
+            _ci/artifacts/vmlinux
+            _ci/artifacts/System.map
+            _ci/artifacts/.config
+            _ci/artifacts/SHA256SUMS
+            _ci/build.log
+            _ci/env.txt
+            _ci/build.rc
+          if-no-files-found: warn
+          retention-days: 30
