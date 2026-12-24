@@ -1,14 +1,32 @@
 name: r5-ci-image-build
 
-# R5-CI: 首次远端裸 Image 构建
+# R5-PERF 性能优化专项
 # 基线: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
-# 补丁: W-1-R2 / W-3-R1 (SHA 先验后应用)
-# 配置: 与 R5-1b 同链, 目标 4f3ae67015d3cab65c25acd3e94149cc6adebd997c499354088880e80d7bb382
-# 工具链: clang/LLVM 14.0.6 (固定版本, 避免 .config 哈希漂移)
-# 并发: -j2 (保守, 首次构建)
+# 补丁: W-1-R2 / W-3-R1 (SHA 先验后应用, 不变)
+# 配置: 目标 4f3ae67015d3cab65c25acd3e94149cc6adebd997c499354088880e80d7bb382
+# 工具链: Ubuntu clang 14.0.6 (runner ubuntu-24.04, 硬断言)
+# 相对 r5-ci-image-build 的差异:
+#   P1 并行度参数化 (jobs 输入, 默认 4), 内存压力自动降级到 -j3
+#   P2 ccache 跨 run 缓存 (键受工具链 + 配置身份约束, 可安全退回全量)
+#   P3 .config 改名为 config.txt 上传并纳入 SHA256SUMS (修复隐藏文件遗漏)
+#   P4 warning 统计改为大小写不敏感 (修复 WARNING 漏计)
+#   P5 分阶段计时 + 资源峰值采样 + ccache 命中统计
 
 on:
   workflow_dispatch:
+    inputs:
+      jobs:
+        description: '并行度 (-jN)'
+        required: false
+        default: '4'
+      use_ccache:
+        description: '启用 ccache (true/false)'
+        required: false
+        default: 'true'
+      label:
+        description: '本轮回溯标签 (如 A / B / C / D)'
+        required: false
+        default: 'unlabeled'
 
 env:
   BASE_COMMIT: fd5ca9cdb6fc60652e7775633ca077bc9e9ae2b0
@@ -18,18 +36,23 @@ env:
   EXPECT_UFSHCD: 4f63fa84ce5da9bb49eefd3546421c8efa3351335528b271d3d84f0f00132e2d
   EXPECT_W1: 00d9831175152c10de85f3d82282cb97d1525842036a7a3acefda910c22fc46b
   EXPECT_W3: 30c471822f16039f2f845512aa19932db480d798c42c18ef024fe68dae47bd81
-  JOBS: 2
+  # 配置身份指纹: 仅当 defconfig/merge fragment/30 条 scripts/config 改变时才变化,
+  # 与源码 commit 无关 -> 允许跨 commit 复用 ccache, 但受工具链 + 配置身份双重约束
+  CFG_ID: c8f2e1a47d90
+  CCACHE_MAXSIZE: 7G
+  JOBS: ${{ github.event.inputs.jobs || '4' }}
+  USE_CCACHE: ${{ github.event.inputs.use_ccache || 'true' }}
+  RUN_LABEL: ${{ github.event.inputs.label || 'unlabeled' }}
 
 jobs:
   build-image:
-    # 必须用 24.04：其 clang-14 = 1:14.0.6-19build4，与本地基线 .config 的
-    # CONFIG_CC_VERSION_TEXT="Ubuntu clang version 14.0.6" 完全一致。
-    # 22.04 (jammy) 的 clang-14 是 14.0.0-1ubuntu1.1，会产出不同的 .config SHA。
+    # 必须 24.04: clang-14 = 1:14.0.6-19build4, 与基线 .config 的
+    # CONFIG_CC_VERSION_TEXT="Ubuntu clang version 14.0.6" 一致。
     runs-on: ubuntu-24.04
     timeout-minutes: 180
 
     steps:
-      - name: 0. Checkout (仅取 workflow 与 patches, 深度 1)
+      - name: 0. Checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
@@ -38,37 +61,35 @@ jobs:
         run: |
           set -e
           mkdir -p "$GITHUB_WORKSPACE/_ci"
-          OUT="$GITHUB_WORKSPACE/_ci/env.txt"
           {
             echo "=== runner ==="
             uname -a
-            echo "--- cpu ---"; nproc; lscpu | grep -E 'Model name|^CPU\(s\)' || true
+            echo "--- cpu ---"; nproc; lscpu | grep -E 'Model name|^CPU\(s\)|^Thread|^Core' || true
             echo "--- mem ---"; free -h || true
-            echo "--- disk ---"; df -h "$GITHUB_WORKSPACE"
+            echo "--- disk ---"; df -h "$GITHUB_WORKSPACE" /tmp
             echo "--- os ---"; cat /etc/os-release | head -3
-            echo "=== start_time ==="
+            echo "=== params ==="
+            echo "run_label = $RUN_LABEL"
+            echo "jobs      = $JOBS"
+            echo "use_ccache= $USE_CCACHE"
+            echo "cfg_id    = $CFG_ID"
+            echo "=== start ==="
             date -u '+%Y-%m-%d %H:%M:%S UTC'
-          } | tee "$OUT"
+          } | tee "$GITHUB_WORKSPACE/_ci/env.txt"
+          echo "PHASE_START env_prep $(date +%s)" > "$GITHUB_WORKSPACE/_ci/timings.txt"
 
-      - name: 2. 安装 clang/LLVM 14.0.6 (固定版本)
+      - name: 2. 安装工具链 + 身份硬断言
         run: |
           set -e
           sudo apt-get update -qq
-          # 必须安装 aarch64 交叉 binutils/gcc：CROSS_COMPILE=aarch64-linux-gnu- 下
-          # LLVM_IAS 未启用时，Kbuild 用 $(CROSS_COMPILE)as 作为汇编器。
-          # 缺它则回退到 x86 /usr/bin/as，报 "unrecognized option '-EL'"。
+          # aarch64 交叉 binutils 必需: 未启用 LLVM_IAS 时 Kbuild 用 $(CROSS_COMPILE)as
           sudo apt-get install -y -qq clang-14 lld-14 llvm-14 \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             bc bison flex libelf-dev libssl-dev ccache device-tree-compiler xz-utils
-          # LLVM=1 分支使用无版本后缀的工具名（clang/ld.lld/llvm-ar/...），
-          # scripts/Kconfig.include:36 会对 $(LD) 做 command -v 检查，缺软链会直接报
-          # "linker 'ld.lld' not found"。故必须建立全部无后缀软链。
+          # LLVM=1 使用无后缀工具名; scripts/Kconfig.include:36 对 $(LD) 做 command -v 检查
           for t in clang clang++ ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
             sudo ln -sf "$(command -v ${t}-14)" "/usr/local/bin/${t}"
           done
-          # 工具链身份硬断言：clang 版本字符串必须精确匹配本地基线，
-          # 否则 .config 中 CONFIG_CC_VERSION_TEXT / CONFIG_CLANG_VERSION 会不同，
-          # 导致 .config SHA256 偏离 4f3ae670...
           CLANG_V=$(clang-14 --version | head -1)
           echo "clang-14 version = [$CLANG_V]"
           if [ "$CLANG_V" != "Ubuntu clang version 14.0.6" ]; then
@@ -78,31 +99,55 @@ jobs:
             echo "  runner   : $(. /etc/os-release; echo $PRETTY_NAME)"
             exit 1
           fi
-          # 交叉工具链硬断言
           for t in aarch64-linux-gnu-as aarch64-linux-gnu-gcc aarch64-linux-gnu-ld \
                    aarch64-linux-gnu-objcopy aarch64-linux-gnu-ar; do
             command -v "$t" >/dev/null || { echo "FATAL: $t missing"; exit 1; }
-          done
-          echo "aarch64-linux-gnu-as : $(aarch64-linux-gnu-as --version | head -1)"
-          echo "TOOLCHAIN_IDENTITY_OK"
-          echo "--- no-suffix symlinks ---"
-          for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
-            printf '%-14s -> %s\n' "$t" "$(readlink -f "/usr/local/bin/$t" 2>/dev/null || echo MISSING)"
           done
           {
             echo "=== toolchain ==="
             clang-14 --version | head -2
             ld.lld-14 --version | head -1
             llvm-ar-14 --version | head -1
-            llvm-nm-14 --version | head -1
-            llvm-objcopy-14 --version | head -1
-            llvm-objdump-14 --version | head -1
-            llvm-strip-14 --version | head -1
-            llvm-readelf-14 --version | head -1
-            llvm-size-14 --version | head -1
+            aarch64-linux-gnu-as --version | head -1
+            aarch64-linux-gnu-gcc --version | head -1
             make --version | head -1
-            gcc --version | head -1
             ccache --version | head -1
+            echo "--- dpkg versions ---"
+            dpkg -l clang-14 lld-14 llvm-14 binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu ccache 2>/dev/null | awk '/^ii/{print $2, $3}'
+            echo "--- no-suffix symlinks ---"
+            for t in clang ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-readelf llvm-size llvm-strip; do
+              printf '%-14s -> %s\n' "$t" "$(readlink -f "/usr/local/bin/$t" 2>/dev/null || echo MISSING)"
+            done
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          echo "TOOLCHAIN_IDENTITY_OK"
+          echo "PHASE_END env_prep $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+          echo "PHASE_START source_clone $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+
+      - name: 2b. ccache 恢复 (键 = OS + 工具链身份 + 配置身份)
+        if: github.event.inputs.use_ccache != 'false'
+        id: ccache-restore
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.cache/ccache
+          # 键构成:
+          #   ubuntu-24.04  -> 固定 clang-14 = 1:14.0.6-19build4
+          #   cfg-$CFG_ID   -> 配置身份指纹 (defconfig + fragment + 30 条 scripts/config)
+          # 不含源码 commit -> 允许跨 commit 复用;
+          # ccache 自身再以 CCACHE_COMPILERCHECK=content 校验编译器内容,
+          # 且 ccache 会因 -D 宏/头文件内容变化自动 miss -> 天然安全
+          key: ccache-${{ runner.os }}-24.04-clang14.0.6-cfg${{ env.CFG_ID }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ runner.os }}-24.04-clang14.0.6-cfg${{ env.CFG_ID }}-
+
+      - name: 2c. ccache 状态 (恢复后)
+        if: always() && github.event.inputs.use_ccache != 'false'
+        run: |
+          {
+            echo "=== ccache (after restore) ==="
+            echo "cache_hit = ${{ steps.ccache-restore.outputs.cache-hit }}"
+            ccache -s || true
+            echo "--- cache dir ---"
+            du -sh "$HOME/.cache/ccache" 2>/dev/null || echo "(empty)"
           } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
 
       - name: 3. 拉取源码并固定基线 commit
@@ -113,19 +158,19 @@ jobs:
           cd kernel54
           git checkout "$BASE_COMMIT"
           GOT=$(git rev-parse HEAD)
-          echo "checkout HEAD = $GOT"
-          [ "$GOT" = "$BASE_COMMIT" ] || { echo "FATAL: base commit mismatch"; exit 1; }
+          [ "$GOT" = "$BASE_COMMIT" ] || { echo "FATAL: base commit mismatch (got $GOT)"; exit 1; }
           {
             echo "=== source ==="
             echo "repo   = $UPSTREAM_REPO"
             echo "base   = $BASE_COMMIT"
             echo "HEAD   = $GOT"
-            echo "branch = $(git rev-parse --abbrev-ref HEAD)"
             echo "desc   = $(git log -1 --pretty='%h %s')"
             echo "date   = $(git log -1 --pretty='%cI')"
             echo "--- baseline file hashes (pre-patch) ---"
             sha256sum include/linux/mm.h drivers/scsi/ufs/ufshcd.c
           } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          echo "PHASE_END source_clone $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+          echo "PHASE_START patch_apply $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 4. 补丁 SHA256 先验后应用
         run: |
@@ -137,10 +182,8 @@ jobs:
           [ -f "$W3" ] || { echo "FATAL: $W3 missing"; exit 1; }
           H1=$(sha256sum "$W1" | awk '{print $1}')
           H3=$(sha256sum "$W3" | awk '{print $1}')
-          echo "W1 sha = $H1"
-          echo "W3 sha = $H3"
-          [ "$H1" = "$EXPECT_W1" ] || { echo "FATAL: W1 sha mismatch (got $H1 want $EXPECT_W1)"; exit 1; }
-          [ "$H3" = "$EXPECT_W3" ] || { echo "FATAL: W3 sha mismatch (got $H3 want $EXPECT_W3)"; exit 1; }
+          [ "$H1" = "$EXPECT_W1" ] || { echo "FATAL: W1 sha mismatch (got $H1)"; exit 1; }
+          [ "$H3" = "$EXPECT_W3" ] || { echo "FATAL: W3 sha mismatch (got $H3)"; exit 1; }
           cd kernel54
           git apply --check "$GITHUB_WORKSPACE/$W1" || { echo "FATAL: W1 apply --check failed"; exit 1; }
           git apply --check "$GITHUB_WORKSPACE/$W3" || { echo "FATAL: W3 apply --check failed"; exit 1; }
@@ -155,9 +198,11 @@ jobs:
           } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
           M=$(sha256sum include/linux/mm.h | awk '{print $1}')
           U=$(sha256sum drivers/scsi/ufs/ufshcd.c | awk '{print $1}')
-          [ "$M" = "$EXPECT_MMH" ] || { echo "FATAL: mm.h post-patch sha mismatch (got $M want $EXPECT_MMH)"; exit 1; }
-          [ "$U" = "$EXPECT_UFSHCD" ] || { echo "FATAL: ufshcd.c post-patch sha mismatch (got $U want $EXPECT_UFSHCD)"; exit 1; }
-          echo "PATCH_OK: both post-patch hashes match expected"
+          [ "$M" = "$EXPECT_MMH" ] || { echo "FATAL: mm.h post-patch sha mismatch (got $M)"; exit 1; }
+          [ "$U" = "$EXPECT_UFSHCD" ] || { echo "FATAL: ufshcd.c post-patch sha mismatch (got $U)"; exit 1; }
+          echo "PATCH_OK"
+          echo "PHASE_END patch_apply $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+          echo "PHASE_START config_gen $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 5. 配置生成 (R5-1b 同链, 30 条 scripts/config)
         run: |
@@ -171,16 +216,10 @@ jobs:
           export CXX="ccache clang++-14"
           export CCACHE_DIR=$HOME/.cache/ccache
           export CCACHE_COMPILERCHECK=content
-          export LD=ld.lld-14
-          export AR=llvm-ar-14
-          export NM=llvm-nm-14
-          export OBJCOPY=llvm-objcopy-14
-          export OBJDUMP=llvm-objdump-14
-          export STRIP=llvm-strip-14
-          export HOSTCC=clang-14
-          export HOSTLD=ld.lld-14
-          export READELF=llvm-readelf-14
-          export OBJSIZE=llvm-size-14
+          export LD=ld.lld-14 AR=llvm-ar-14 NM=llvm-nm-14 OBJCOPY=llvm-objcopy-14
+          export OBJDUMP=llvm-objdump-14 STRIP=llvm-strip-14
+          export HOSTCC=clang-14 HOSTLD=ld.lld-14
+          export READELF=llvm-readelf-14 OBJSIZE=llvm-size-14
 
           mkdir -p /tmp/ccache-masquerade
           ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang
@@ -189,16 +228,15 @@ jobs:
           ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang++-14
           export PATH="/tmp/ccache-masquerade:$PATH"
 
-          echo "=== [S1] make gki_defconfig ==="
+          echo "=== [S1] gki_defconfig ==="
           make O=out gki_defconfig
-          echo "S1 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+          echo "S1 sha=$(sha256sum out/.config | awk '{print $1}') lines=$(wc -l < out/.config)"
 
-          echo "=== [S2] merge kona_QGKI.config (cwd=out) ==="
+          echo "=== [S2] merge kona_QGKI.config ==="
           ( cd out && ../scripts/kconfig/merge_config.sh -m .config ../arch/arm64/configs/vendor/kona_QGKI.config )
-          echo "S2 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+          echo "S2 sha=$(sha256sum out/.config | awk '{print $1}') lines=$(wc -l < out/.config)"
 
           echo "=== [S3] 30 条 scripts/config ==="
-          set -x
           bash scripts/config --file out/.config --enable  I2C
           bash scripts/config --file out/.config --enable  POWER_SUPPLY
           bash scripts/config --file out/.config --enable  INPUT
@@ -229,12 +267,13 @@ jobs:
           bash scripts/config --file out/.config --enable  TOUCHSCREEN_STMFTS
           bash scripts/config --file out/.config --enable  ION_MSM_HEAPS
           bash scripts/config --file out/.config --enable  ION_SYSTEM_HEAP
-          set +x
-          echo "S3 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+          echo "S3 sha=$(sha256sum out/.config | awk '{print $1}') lines=$(wc -l < out/.config)"
 
           echo "=== [S4] olddefconfig ==="
           make O=out ARCH=arm64 olddefconfig
-          echo "S4 sha = $(sha256sum out/.config | awk '{print $1}')  lines=$(wc -l < out/.config)"
+          echo "S4 sha=$(sha256sum out/.config | awk '{print $1}') lines=$(wc -l < out/.config)"
+          echo "PHASE_END config_gen $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+          echo "PHASE_START config_assert $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 6. 配置断言 (SHA256 + 关键符号)
         run: |
@@ -242,7 +281,6 @@ jobs:
           cd "$GITHUB_WORKSPACE/kernel54"
           GOT=$(sha256sum out/.config | awk '{print $1}')
           LINES=$(wc -l < out/.config)
-          echo "final .config sha = $GOT  lines=$LINES  expect=$EXPECT_CONFIG"
           {
             echo "=== config ==="
             echo "sha   = $GOT"
@@ -253,24 +291,40 @@ jobs:
             echo "--- required symbols ---"
             grep -E '^(CONFIG_QGKI|CONFIG_SPECULATIVE_PAGE_FAULT|CONFIG_MMU|CONFIG_SMP|CONFIG_ARM64_PAGE_SHIFT)=' out/.config || true
           } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
-          # 关键符号断言
           grep -q '^CONFIG_QGKI=y$' out/.config || { echo "FATAL: CONFIG_QGKI != y"; exit 1; }
           grep -q '^CONFIG_SPECULATIVE_PAGE_FAULT=y$' out/.config || { echo "FATAL: CONFIG_SPECULATIVE_PAGE_FAULT != y"; exit 1; }
           grep -q '^CONFIG_MMU=y$' out/.config || { echo "FATAL: CONFIG_MMU != y"; exit 1; }
           grep -q '^CONFIG_SMP=y$' out/.config || { echo "FATAL: CONFIG_SMP != y"; exit 1; }
           grep -q '^CONFIG_ARM64_PAGE_SHIFT=12$' out/.config || { echo "FATAL: CONFIG_ARM64_PAGE_SHIFT != 12"; exit 1; }
-          # 完整 SHA 断言
           if [ "$GOT" != "$EXPECT_CONFIG" ]; then
             echo "FATAL: .config sha mismatch (got $GOT want $EXPECT_CONFIG)"
-            echo "--- 上下文: 编译器身份符号 ---"
-            grep -E '^CONFIG_(CC_VERSION_TEXT|CLANG_VERSION)=' out/.config || true
             exit 1
           fi
           echo "CONFIG_OK: sha + all 5 required symbols match"
+          # P3: CI 原始 .config 以非隐藏名归档, 修复 actions/upload-artifact 对 dotfile 的过滤
+          mkdir -p "$GITHUB_WORKSPACE/_ci/artifacts"
+          cp out/.config "$GITHUB_WORKSPACE/_ci/artifacts/config.txt"
+          echo "config.txt sha=$(sha256sum "$GITHUB_WORKSPACE/_ci/artifacts/config.txt" | awk '{print $1}')"
+          echo "PHASE_END config_assert $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+          echo "PHASE_START build $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
-      - name: 7. 构建裸 Image (-j2)
+      - name: 7. ccache 初始化与统计基线
+        if: github.event.inputs.use_ccache != 'false'
         run: |
           set -e
+          ccache --version | head -1
+          ccache -M "$CCACHE_MAXSIZE"
+          ccache -z
+          {
+            echo "=== ccache (pre-build) ==="
+            ccache -s
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          echo "PHASE_END ccache_setup $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+          echo "PHASE_START build_wait $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+
+      - name: 8. 构建裸 Image (-j${{ env.JOBS }})
+        id: build
+        run: |
           cd "$GITHUB_WORKSPACE/kernel54"
 
           export ARCH=arm64 LLVM=1 CROSS_COMPILE=aarch64-linux-gnu-
@@ -286,36 +340,107 @@ jobs:
           ln -sf "$(command -v ccache)" /tmp/ccache-masquerade/clang++-14
           export PATH="/tmp/ccache-masquerade:$PATH"
 
-          ccache -z || true
-          echo "=== build start: $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+          CI="$GITHUB_WORKSPACE/_ci"
+          JOBS="${{ env.JOBS }}"
+          DEGRADED=0
+
+          # ---- P5: 资源采样 (后台, 10s) ----
+          ( while true; do
+              A=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo)
+              U=$(df -Pm "$GITHUB_WORKSPACE" | awk 'NR==2{print $3}')
+              echo "$(date -u '+%H:%M:%S') avail_mb=$A disk_used_mb=$U" >> "$CI/resource.log"
+              sleep 10
+            done ) &
+          MON=$!
+
+          run_build() {
+            local J=$1
+            set +e
+            set -o pipefail
+            make O=out -j"$J" \
+              LLVM=1 \
+              CC="ccache clang-14" \
+              CXX="ccache clang++-14" \
+              READELF=llvm-readelf-14 \
+              OBJSIZE=llvm-size-14 \
+              KCFLAGS="-Wno-align-mismatch -Wno-error -Wno-void-pointer-to-int-cast -Wno-unused-const-variable -Wno-section -Wno-misleading-indentation" \
+              Image 2>&1 | tee "$CI/build.log"
+            local RC=${PIPESTATUS[0]}
+            set -e
+            return $RC
+          }
+
+          echo "=== build start (-j$JOBS): $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+          B0=$(date +%s)
           set +e
-          set -o pipefail
-          make O=out -j"$JOBS" \
-            LLVM=1 \
-            CC="ccache clang-14" \
-            CXX="ccache clang++-14" \
-            READELF=llvm-readelf-14 \
-            OBJSIZE=llvm-size-14 \
-            KCFLAGS="-Wno-align-mismatch -Wno-error -Wno-void-pointer-to-int-cast -Wno-unused-const-variable -Wno-section -Wno-misleading-indentation" \
-            Image 2>&1 | tee "$GITHUB_WORKSPACE/_ci/build.log"
-          RC=${PIPESTATUS[0]}
+          run_build "$JOBS"
+          RC=$?
           set -e
-          echo "=== build end: $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+          B1=$(date +%s)
+          echo "=== build end (-j$JOBS): $(date -u '+%Y-%m-%d %H:%M:%S UTC') rc=$RC ==="
+          echo "build_seconds=$((B1-B0))" >> "$CI/timings.txt"
+          echo "build_jobs=$JOBS" >> "$CI/timings.txt"
+          echo "build_rc=$RC" >> "$CI/timings.txt"
+
+          # ---- P1: -j4 资源压力自动降级到 -j3 (不降低任何验证标准) ----
+          if [ "$RC" -ne 0 ] && [ "$JOBS" -gt 3 ]; then
+            echo "--- 检测到 -j$JOBS 失败, 尝试降级 -j3 (不跳过任何校验) ---"
+            echo "degrade_from=-j$JOBS to=-j3 reason=rc$RC" >> "$CI/timings.txt"
+            JOBS=3
+            DEGRADED=1
+            echo "=== rebuild start (-j3): $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="
+            B2=$(date +%s)
+            set +e
+            run_build 3
+            RC=$?
+            set -e
+            B3=$(date +%s)
+            echo "build_seconds=$((B3-B2))" >> "$CI/timings.txt"
+            echo "build_jobs=3" >> "$CI/timings.txt"
+            echo "build_rc=$RC" >> "$CI/timings.txt"
+          fi
+
+          kill $MON 2>/dev/null || true
+          wait $MON 2>/dev/null || true
+
+          echo "$RC" > "$CI/build.rc"
           echo "BUILD_RC=$RC"
-          echo "$RC" > "$GITHUB_WORKSPACE/_ci/build.rc"
-          {
-            echo "=== build ==="
-            echo "rc    = $RC"
-            echo "jobs  = $JOBS"
-            echo "ccache:"; ccache -s || true
-          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+
+          # 资源峰值
+          if [ -f "$CI/resource.log" ]; then
+            MIN_A=$(awk -F'avail_mb=' '{split($2,a," "); if(a[1]!="" && (MIN==""||a[1]<MIN)) MIN=a[1]} END{print MIN}' "$CI/resource.log")
+            MAX_D=$(awk -F'disk_used_mb=' '{print $2}' "$CI/resource.log" | sort -n | tail -1)
+            SAMPLES=$(wc -l < "$CI/resource.log")
+            echo "resource_min_avail_mb=$MIN_A" >> "$CI/timings.txt"
+            echo "resource_max_disk_used_mb=$MAX_D" >> "$CI/timings.txt"
+            echo "resource_samples=$SAMPLES" >> "$CI/timings.txt"
+          fi
+          echo "degraded=$DEGRADED" >> "$CI/timings.txt"
           exit "$RC"
 
-      - name: 8. 产物核验与 SHA256
+      - name: 9. ccache 统计与保存
+        if: always() && github.event.inputs.use_ccache != 'false'
+        run: |
+          {
+            echo "=== ccache (post-build) ==="
+            ccache -s || true
+            echo "--- ccache dir size ---"
+            du -sh "$HOME/.cache/ccache" 2>/dev/null || echo "(empty)"
+          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          echo "PHASE_END build $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
+
+      - name: 9b. ccache 保存 (仅成功构建, 防止缓存被污染)
+        if: success() && github.event.inputs.use_ccache != 'false'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ runner.os }}-24.04-clang14.0.6-cfg${{ env.CFG_ID }}-${{ github.run_id }}
+
+      - name: 10. 产物核验与 SHA256
         if: always()
         run: |
-          set -e
           cd "$GITHUB_WORKSPACE/kernel54"
+          CI="$GITHUB_WORKSPACE/_ci"
           IMG=out/arch/arm64/boot/Image
           VM=out/vmlinux
           SM=out/System.map
@@ -328,42 +453,48 @@ jobs:
                 echo "$f : MISSING"
               fi
             done
-          } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
-          # 复制产物到 _ci/ 便于归档
-          mkdir -p "$GITHUB_WORKSPACE/_ci/artifacts"
-          for f in "$IMG" "$VM" "$SM" out/.config; do
-            [ -f "$f" ] && cp -v "$f" "$GITHUB_WORKSPACE/_ci/artifacts/$(basename "$f")" || true
+          } | tee -a "$CI/env.txt"
+          mkdir -p "$CI/artifacts"
+          for f in "$IMG" "$VM" "$SM"; do
+            [ -f "$f" ] && cp "$f" "$CI/artifacts/$(basename "$f")" || true
           done
-          # 生成 SHA256 清单
-          ( cd "$GITHUB_WORKSPACE/_ci/artifacts" && sha256sum * > SHA256SUMS 2>/dev/null || true; cat SHA256SUMS || true )
-          # Image 头 16 字节 (确认非 MZ/ELF 包装)
+          # config.txt 已在 step 6 归档; 此处兜底
+          [ -f "$CI/artifacts/config.txt" ] || cp out/.config "$CI/artifacts/config.txt" 2>/dev/null || true
+          # P3: SHA256SUMS 必须包含 config.txt
+          ( cd "$CI/artifacts" && sha256sum Image vmlinux System.map config.txt > SHA256SUMS 2>/dev/null || sha256sum * > SHA256SUMS; cat SHA256SUMS )
           if [ -f "$IMG" ]; then
             echo "--- Image first 16 bytes ---"
-            xxd -l 16 "$IMG" || true
-            echo "--- file type ---"
-            file "$IMG" || true
+            od -A x -t x1 -N 16 "$IMG"
+            echo "--- Image ARM64 magic @0x38 ---"
+            od -A d -t x1 -j 56 -N 4 "$IMG"
           fi
-          # 日志统计
-          if [ -f "$GITHUB_WORKSPACE/_ci/build.log" ]; then
-            echo "--- build.log stats ---"
-            echo "lines  = $(wc -l < "$GITHUB_WORKSPACE/_ci/build.log")"
-            echo "errors = $(grep -cE '\berror:|\*\*\* \[.*\] Error ' "$GITHUB_WORKSPACE/_ci/build.log" || true)"
-            echo "warns  = $(grep -cE '\bwarning:' "$GITHUB_WORKSPACE/_ci/build.log" || true)"
+          # P4: warning 统计改为大小写不敏感
+          if [ -f "$CI/build.log" ]; then
+            {
+              echo "--- build.log stats (case-insensitive) ---"
+              echo "lines    = $(wc -l < "$CI/build.log")"
+              echo "errors   = $(grep -ciE 'error:|\*\*\* \[.*\] Error ' "$CI/build.log" || true)"
+              echo "warnings = $(grep -ciE 'warning' "$CI/build.log" || true)"
+              echo "--- warning lines (verbatim) ---"
+              grep -inE 'warning' "$CI/build.log" || echo "(none)"
+            } | tee -a "$CI/env.txt"
           fi
 
-      - name: 9. 上传产物
+      - name: 11. 上传产物
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: r5-ci-image-${{ github.run_id }}
+          name: r5-ci-perf-${{ github.event.inputs.label }}-j${{ env.JOBS }}-${{ github.run_id }}
           path: |
             _ci/artifacts/Image
             _ci/artifacts/vmlinux
             _ci/artifacts/System.map
-            _ci/artifacts/.config
+            _ci/artifacts/config.txt
             _ci/artifacts/SHA256SUMS
             _ci/build.log
-            _ci/env.txt
             _ci/build.rc
+            _ci/env.txt
+            _ci/timings.txt
+            _ci/resource.log
           if-no-files-found: warn
           retention-days: 30
