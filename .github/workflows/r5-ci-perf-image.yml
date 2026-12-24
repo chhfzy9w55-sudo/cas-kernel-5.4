@@ -124,7 +124,7 @@ jobs:
           echo "PHASE_START source_clone $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 2b. ccache 恢复 (键 = OS + 工具链身份 + 配置身份)
-        if: env.USE_CCACHE == 'true'
+        if: github.event.inputs.use_ccache != 'false'
         id: ccache-restore
         uses: actions/cache/restore@v4
         with:
@@ -140,7 +140,7 @@ jobs:
             ccache-${{ runner.os }}-24.04-clang14.0.6-cfg${{ env.CFG_ID }}-
 
       - name: 2c. ccache 状态 (恢复后)
-        if: always() && env.USE_CCACHE == 'true'
+        if: always() && github.event.inputs.use_ccache != 'false'
         run: |
           {
             echo "=== ccache (after restore) ==="
@@ -309,7 +309,7 @@ jobs:
           echo "PHASE_START build $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 7. ccache 初始化与统计基线
-        if: env.USE_CCACHE == 'true'
+        if: github.event.inputs.use_ccache != 'false'
         run: |
           set -e
           ccache --version | head -1
@@ -419,7 +419,7 @@ jobs:
           exit "$RC"
 
       - name: 9. ccache 统计与保存
-        if: always() && env.USE_CCACHE == 'true'
+        if: always() && github.event.inputs.use_ccache != 'false'
         run: |
           {
             echo "=== ccache (post-build) ==="
@@ -430,7 +430,7 @@ jobs:
           echo "PHASE_END build $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 9b. ccache 保存 (仅成功构建, 防止缓存被污染)
-        if: success() && env.USE_CCACHE == 'true'
+        if: success() && github.event.inputs.use_ccache != 'false'
         uses: actions/cache/save@v4
         with:
           path: ~/.cache/ccache
