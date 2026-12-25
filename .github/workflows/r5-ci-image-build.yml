@@ -214,30 +214,28 @@ jobs:
           echo "PHASE_END patch_apply $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
           echo "PHASE_START config_gen $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
-      - name: "4b. R5-REPRO 生成确定性 signing_key.pem"
+      - name: "4b. R5-REPRO 写入固定 signing_key.pem"
         run: |
           set -e
           cd "$GITHUB_WORKSPACE/kernel54"
-          # CONFIG_MODULE_SIG_KEY="certs/signing_key.pem" 且该文件不在仓库中,
-          # 内核 certs/Makefile 会随机生成新 RSA 密钥 -> system_certificate_list
-          # 每次不同 -> vmlinux/Image 不可复现。
-          # 方案: 构建前预先生成固定密钥 (固定 RSA 参数 + 固定有效期),
-          #       使 extract-cert 提取的公钥恒定。
-          # 不修改内核源码, 不改变 CONFIG, 仅提供输入文件。
-          KEY=certs/signing_key.pem
-          if [ -f "$KEY" ]; then
-            echo "existing $KEY"
-          else
-            openssl req -new -x509 -nodes -utf8 \
-              -newkey rsa:2048 \
-              -days 36500 \
-              -subj "/CN=cas R5-REPRO module signing key" \
-              -keyout "$KEY" \
-              -out "$KEY" \
-              -outform PEM \
-              -sha512
+          # 根因: CONFIG_MODULE_SIG_KEY="certs/signing_key.pem" 且该文件不在仓库中,
+          # 内核 certs/Makefile 会调用 openssl 随机生成新 RSA 密钥,
+          # 其公钥经 extract-cert 进入 system_certificate_list -> vmlinux/Image
+          # 每次不同 -> 不可复现。
+          # openssl req -newkey 每次都产生随机私钥, 即使参数全固定也无法复现,
+          # 因此必须内嵌一份固定 PEM。
+          # 本步骤仅提供构建输入文件, 不修改内核源码, 不改变 CONFIG。
+          mkdir -p certs
+          echo 'LS0tLS1CRUdJTiBQUklWQVRFIEtFWS0tLS0tCk1JSUV2Z0lCQURBTkJna3Foa2lHOXcwQkFRRUZBQVNDQktnd2dnU2tBZ0VBQW9JQkFRREorVG1rajhRZWlGdHEKakhJdkY0MndjYVJwTUlER3VMT2F0MzBHTEZiQmt0QW9rUDVFckFjUWNWWk4yWDlKSjVuV1dYV3BrTm1QSDBETApzUEFsMy9KOHNzVUNNOHB0UHlQL1h1aFN0V2FXRFJGcDdtK1EyMG5aYnZEYzBTUWJjcThvTE9uNTFGa0hvQ1hzCnV4M1BRTERLamhlVE5hTUpDc3ZKaE4vUGlzMDBWT0hHVURWeWJTZWMvOW1MNU52aXpYTU5INDhvU1Rwd2lhMHAKd2ZpSlBzN3k2SnZqM0d3L1NUZWVSQ1M1eG0rbWZsQVhibXJVRWpQRWNSbkpUOFo2bVlMQysrRllGa3gzUjRabwo5cHRoZjJVdGtZSUZrc1YzN092Vi9IbnF6eVZCaS9Zd3BHVXpYMmtEd2NHeW5WZ3kyNGgvRUxYK0FEZmNTbXJOCjJQM3VydTFMQWdNQkFBRUNnZ0VBQVBaZC9LV0hPbjZ1czk1aGI4R2UxYWxJRGd6RGhZdmxTZ1A5amE3UFlEZDAKaDFPc3lyTUQrRDNYUEZrTDdQK3o5Q2c5Zkx1dHh2dk1oUDVMRW52RXBRZFJZbVdNZU03dmpUd1VxVzVjWkRJTApKU2JGbU1WK3hoblNhQ0lZcVNlUlJCUXBLVlBBYk5KZ2NXNWlydlR2Q21ZNTdWZ2tRMHhqRFFKM05uWnNtbllICm9jbkZFblBkM0RqQ3U3bkYwOUFZdGwvT3p0V0xqbHYwem1kMlpVM2Z1dWtVcUNzMDE0anczUXFxMldKUlIwT0wKMlFTMjJoTzVwdlNNY1V0WCtXVEdtRlpqdzZHeDAvUkRiSHRLQVI1OUk1NDRBSnI1WTZHNGNmMkhjVzl6cittZwo1c1pGUEFsb3FCMmNvMDBtc0dmaUtTb1NYQ0JueU4yU0ZCTkJuazY5T1FLQmdRRG9OOHlSZVl1R0Z1bVk2cVpzClhkOVl2VWNmMU1JeFVBYXpSNkVtUlFxM0xlVW5jMnhpeUFWYjJDdkVzdWE5c3dkNHc2VGs1WWxNSGliTHo4OHcKWjdSWWt0ZHc4OVA5bUV5aWI4Y1JyUFFqS2ltQXhmTkFwaVd5R0d2QlBNcVFTL0FaMU9IUjRrMEE2OXJucnZpVApWU1NqanVKMkNWZGRhNEtCWjVGVUxZTjNhUUtCZ1FEZXFIMURKd2dKTnlsc1g5WHdlVXFQYzZNeUV6WkoxU0tSCnVhN3N0b1lzNDZ1Z2ZpQWdJK3EvaHUzcTBkUGdqWEgyU010N2ROb3k5Mms1T3o2bXdDb05uWllqUWtGQTdzbU8KbHlaTDhqYnAwem5XMURkcU10aEx6NUV5WUpzbUZNcTVuNzU2NHVrZkpQVHc0dmIxWU9vL0RKTFVaODhmZng3SwpVeFJGenJiOGt3S0JnUUNaOFZQR0pPTmYweFNzOFBHKzZVUkZHY1ZxenFxbDhqMWU0Rjl1ZFZxek1OTzNJWWQ2CnZNc0FwZi90K0FPTFFvSHpodzlyUnRlTUJIa0hxQTNjTXdPVnJGTHlhRkhpemZJUHhUWWMrNkVsSnJBNDFBRjgKbkNobE5sZEkxVG9jQ3B0ekpITkhwbFFTQmtrcVNnNHo3Yi9LUmREUEcwWTFnaTRVQjBxS21WbUw4UUtCZ1FDMworMDl1RXExd04vVnhpSXNXSnBNMmo5M1V2YzFKR3VWeXRwVFZJa2tpaEluSGx4QmlubXNXRVo4OFBsK3VHQktICjZFVERZWjMvS1RMNFNIMFBlcEFGS2licVFZLzc0SlFKejlta1BhT2tlSlk5YnFQUGkrM3dUclp5Z3lNUVIzUHcKQ0JCMEtGVnJGN1dSNm1rWC94bndPU3FHZXJUS0dOZFBaWERGOGZhQUl3S0JnSHRCSWVOSGRuRGRxdENVTkh0NwpPM0d5ZmxXSWlmVVpHSmVjbDEwZ3l2d1VCRkxHdG51RUt1MGRiWDRwS3E4WFQrNUFheHhkZkZWZkN3L3RKNGFTCjZONW53dXU3N3F0clFxcGIydWdGSCtxV1ZJTStuY2RvQ1Fyb2RIOFFOYXBnWjFqQm5jQUlmc0VtVkhYWkl6WlUKME54OG9iQmZodmVXN3dhbzdUUzYxV0ZXCi0tLS0tRU5EIFBSSVZBVEUgS0VZLS0tLS0KLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUROekNDQWgrZ0F3SUJBZ0lVQjBxYmJnWWZCRW1pQ1pKNnZ4bDdLODVZbUxFd0RRWUpLb1pJaHZjTkFRRU4KQlFBd0tqRW9NQ1lHQTFVRUF3d2ZZMkZ6SUZJMUxWSkZVRkpQSUcxdlpIVnNaU0J6YVdkdWFXNW5JR3RsZVRBZwpGdzB5TmpFeU1qVXhORFUwTkROYUdBOHlNVEkyTVRJd01URTBOVFEwTTFvd0tqRW9NQ1lHQTFVRUF3d2ZZMkZ6CklGSTFMVkpGVUZKUElHMXZaSFZzWlNCemFXZHVhVzVuSUd0bGVUQ0NBU0l3RFFZSktvWklodmNOQVFFQkJRQUQKZ2dFUEFEQ0NBUW9DZ2dFQkFNbjVPYVNQeEI2SVcycU1jaThYamJCeHBHa3dnTWE0czVxM2ZRWXNWc0dTMENpUQova1NzQnhCeFZrM1pmMGtubWRaWmRhbVEyWThmUU11dzhDWGY4bnl5eFFJenltMC9JLzllNkZLMVpwWU5FV251CmI1RGJTZGx1OE56UkpCdHlyeWdzNmZuVVdRZWdKZXk3SGM5QXNNcU9GNU0xb3drS3k4bUUzOCtLelRSVTRjWlEKTlhKdEo1ei8yWXZrMitMTmN3MGZqeWhKT25DSnJTbkIrSWsrenZMb20rUGNiRDlKTjU1RUpMbkdiNlorVUJkdQphdFFTTThSeEdjbFB4bnFaZ3NMNzRWZ1dUSGRIaG1qMm0yRi9aUzJSZ2dXU3hYZnM2OVg4ZWVyUEpVR0w5akNrClpUTmZhUVBCd2JLZFdETGJpSDhRdGY0QU45eEthczNZL2U2dTdVc0NBd0VBQWFOVE1GRXdIUVlEVlIwT0JCWUUKRkNoRnhXRkFneXoremFQV3h3TExzcyt0QlhUdU1COEdBMVVkSXdRWU1CYUFGQ2hGeFdGQWd5eit6YVBXeHdMTApzcyt0QlhUdU1BOEdBMVVkRXdFQi93UUZNQU1CQWY4d0RRWUpLb1pJaHZjTkFRRU5CUUFEZ2dFQkFBdUNVL28wCnhncWNkS2tPbDdxVjlIYUR5OUljRjY5WkRhVUhYR2MxMm5FQ2tmTjEyTVpNeVdETGhOYVN3cU9XTXlsV3dnNkoKRVJUcjE2VnhUWUpwczZlQkp1VHJsZHQ4b0JpY05jWEFRdjBPQklMUkRPR3A0RG05Sm9ObWlWblJPQ1pLdE50VgpwazcrVVZpdTQyNm45UklWMmlxcGVUekV2aEM1emNQZkFRMTFscVArUGlMOExaQzBOYnRCbTYwand3YWZFa1ViCjhnZTJPdUdVK2xPck9RK1R1YW5XYXRudy8rZ09Wa3NNaFcxV1hYWk02S3NWTUdNeDcwWi9VQXJralNwb3AxT0MKcHhncS96U1N0OGtOWWxZQWdsSWdFT2lqTTFuT0ZZZE1jK1orWER6ajJ1Szk3RndCLzF6NUxOdG8yQVBSZ1lUcwo2R1Y0eE9kdkFZRXJPN2c9Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K' | base64 -d > certs/signing_key.pem
+          chmod 600 certs/signing_key.pem
+          GOT=$(sha256sum certs/signing_key.pem | awk '{print $1}')
+          echo "signing_key.pem sha256 = $GOT"
+          if [ "$GOT" != "92c7fd7248f48cd7f7822d1c75666a3baab5b03c7d5bbfbbad39310798b8afd7" ]; then
+            echo "FATAL: signing_key.pem sha mismatch (got $GOT)"
+            exit 1
           fi
-          sha256sum "$KEY" | tee "$GITHUB_WORKSPACE/_ci/signing_key_sha.txt"
+          echo "SIGNING_KEY_OK"
+          echo "$GOT" | tee "$GITHUB_WORKSPACE/_ci/signing_key_sha.txt"
 
       - name: 5. 配置生成 (R5-1b 同链, 30 条 scripts/config)
         run: |
