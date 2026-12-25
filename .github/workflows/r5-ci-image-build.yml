@@ -43,6 +43,16 @@ env:
   JOBS: ${{ github.event.inputs.jobs || '4' }}
   USE_CCACHE: ${{ github.event.inputs.use_ccache || 'true' }}
   RUN_LABEL: ${{ github.event.inputs.label || 'unlabeled' }}
+  # === R5-REPRO: 固定构建身份 (消除 mkcompile_h 的非确定性) ===
+  # BASE_COMMIT 的提交时间, 用作 UTS_VERSION 的 TIMESTAMP 字段
+  KBUILD_BUILD_TIMESTAMP: 'Tue Aug 22 07:06:28 UTC 2023'
+  KBUILD_BUILD_USER: 'cas'
+  KBUILD_BUILD_HOST: 'cas-ci'
+  KBUILD_BUILD_VERSION: '1'
+  SOURCE_DATE_EPOCH: '1692687988'
+  TZ: 'UTC'
+  LC_ALL: 'C'
+  LOCALVERSION: ''
 
 jobs:
   build-image:
@@ -359,6 +369,10 @@ jobs:
             set -o pipefail
             make O=out -j"$J" \
               LLVM=1 \
+              KBUILD_BUILD_TIMESTAMP="$KBUILD_BUILD_TIMESTAMP" \
+              KBUILD_BUILD_USER="$KBUILD_BUILD_USER" \
+              KBUILD_BUILD_HOST="$KBUILD_BUILD_HOST" \
+              KBUILD_BUILD_VERSION="$KBUILD_BUILD_VERSION" \
               CC="ccache clang-14" \
               CXX="ccache clang++-14" \
               READELF=llvm-readelf-14 \
@@ -462,6 +476,23 @@ jobs:
           [ -f "$CI/artifacts/config.txt" ] || cp out/.config "$CI/artifacts/config.txt" 2>/dev/null || true
           # P3: SHA256SUMS 必须包含 config.txt
           ( cd "$CI/artifacts" && sha256sum Image vmlinux System.map config.txt > SHA256SUMS 2>/dev/null || sha256sum * > SHA256SUMS; cat SHA256SUMS )
+          # R5-REPRO: 提取可复现性指纹
+          {
+            echo "--- UTS fingerprint (from Image) ---"
+            if [ -f "$IMG" ]; then
+              strings -a "$IMG" | grep -m1 '^Linux version ' || echo "(UTS string not found)"
+            fi
+            echo "--- generated/compile.h ---"
+            cat out/include/generated/compile.h 2>/dev/null || echo "(missing)"
+            echo "--- build identity env ---"
+            echo "KBUILD_BUILD_TIMESTAMP=$KBUILD_BUILD_TIMESTAMP"
+            echo "KBUILD_BUILD_USER=$KBUILD_BUILD_USER"
+            echo "KBUILD_BUILD_HOST=$KBUILD_BUILD_HOST"
+            echo "KBUILD_BUILD_VERSION=$KBUILD_BUILD_VERSION"
+            echo "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+            echo "TZ=$TZ LC_ALL=$LC_ALL LOCALVERSION=[$LOCALVERSION]"
+            echo "out/.version=[$(cat out/.version 2>/dev/null || echo none)]"
+          } | tee "$CI/repro_fingerprint.txt"
           if [ -f "$IMG" ]; then
             echo "--- Image first 16 bytes ---"
             od -A x -t x1 -N 16 "$IMG"
@@ -496,5 +527,6 @@ jobs:
             _ci/env.txt
             _ci/timings.txt
             _ci/resource.log
+            _ci/repro_fingerprint.txt
           if-no-files-found: warn
           retention-days: 30
