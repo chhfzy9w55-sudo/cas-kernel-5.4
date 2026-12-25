@@ -80,6 +80,9 @@ jobs:
             echo "--- os ---"; cat /etc/os-release | head -3
             echo "=== params ==="
             echo "run_label = $RUN_LABEL"
+            echo "run_id    = ${{ github.run_id }}"
+            echo "run_attempt = ${{ github.run_attempt }}"
+            echo "workflow_commit = ${{ github.sha }}"
             echo "jobs      = $JOBS"
             echo "use_ccache= $USE_CCACHE"
             echo "cfg_id    = $CFG_ID"
@@ -489,6 +492,8 @@ jobs:
             echo "--- ccache dir size ---"
             du -sh "$HOME/.cache/ccache" 2>/dev/null || echo "(empty)"
           } | tee -a "$GITHUB_WORKSPACE/_ci/env.txt"
+          { ccache -s || true; echo "--- dir size ---"; du -sh "$HOME/.cache/ccache" 2>/dev/null || true; } \
+            > "$GITHUB_WORKSPACE/_ci/ccache_after_build.txt"
           echo "PHASE_END build $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
       - name: 9b. ccache 保存 (仅成功构建, 防止缓存被污染)
@@ -576,5 +581,7 @@ jobs:
             _ci/timings.txt
             _ci/resource.log
             _ci/repro_fingerprint.txt
+            _ci/signing_key_sha.txt
+            _ci/ccache_after_build.txt
           if-no-files-found: warn
           retention-days: 30
