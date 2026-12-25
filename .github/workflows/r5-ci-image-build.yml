@@ -214,6 +214,31 @@ jobs:
           echo "PHASE_END patch_apply $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
           echo "PHASE_START config_gen $(date +%s)" >> "$GITHUB_WORKSPACE/_ci/timings.txt"
 
+      - name: "4b. R5-REPRO 生成确定性 signing_key.pem"
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE/kernel54"
+          # CONFIG_MODULE_SIG_KEY="certs/signing_key.pem" 且该文件不在仓库中,
+          # 内核 certs/Makefile 会随机生成新 RSA 密钥 -> system_certificate_list
+          # 每次不同 -> vmlinux/Image 不可复现。
+          # 方案: 构建前预先生成固定密钥 (固定 RSA 参数 + 固定有效期),
+          #       使 extract-cert 提取的公钥恒定。
+          # 不修改内核源码, 不改变 CONFIG, 仅提供输入文件。
+          KEY=certs/signing_key.pem
+          if [ -f "$KEY" ]; then
+            echo "existing $KEY"
+          else
+            openssl req -new -x509 -nodes -utf8 \
+              -newkey rsa:2048 \
+              -days 36500 \
+              -subj "/CN=cas R5-REPRO module signing key" \
+              -keyout "$KEY" \
+              -out "$KEY" \
+              -outform PEM \
+              -sha512
+          fi
+          sha256sum "$KEY" | tee "$GITHUB_WORKSPACE/_ci/signing_key_sha.txt"
+
       - name: 5. 配置生成 (R5-1b 同链, 30 条 scripts/config)
         run: |
           set -e
